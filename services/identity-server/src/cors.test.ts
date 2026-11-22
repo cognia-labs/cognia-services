@@ -50,7 +50,11 @@ describe("cors helpers", () => {
 
   it("covers only the routes a browser SPA calls", () => {
     expect(isCorsPath("/api/auth/oauth2/token")).toBe(true)
+    expect(isCorsPath("/api/account/config")).toBe(true)
     expect(isCorsPath("/api/account/deletion")).toBe(true)
+    expect(isCorsPath("/api/account/identities")).toBe(true)
+    expect(isCorsPath("/api/account/identities/link")).toBe(true)
+    expect(isCorsPath("/api/account/identities/link/claim")).toBe(true)
     expect(isCorsPath("/api/auth/oauth2/authorize")).toBe(false)
     expect(isCorsPath("/api/auth/sign-in/social")).toBe(false)
   })

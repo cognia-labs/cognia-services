@@ -44,7 +44,7 @@ clear. Snapshots and compaction are phase 3b.
 
 **Routes** (`/v1/`): `health`, `space`, `space/genesis`, `registry` (GET `?after=`, POST), `envelopes/self`, `envelopes/recovery`, `enroll/requests` (POST, GET), `enroll/requests/:id` (GET, DELETE) and its `nonce`, `reveal`, `deny`, `ops` (POST, GET), `socket/ticket`, and `socket` (ticket only). `src/routes.ts` is the list; anything else is a 404 before authentication.
 
-**Account deletion.** `SyncAdmin` (a named entrypoint, never routed over HTTP) has `purgeSpace(userId)`. The identity Worker calls it through its `SYNC_ADMIN` binding when an account's cooling-off ends, and it deletes the whole space, op log included.
+**Account deletion.** `SyncAdmin` (a named entrypoint, never routed over HTTP) has `purgeSpace(userId)`. The identity Worker calls it through its `SYNC_ADMIN` binding when an account's cooling-off ends; it deletes the whole space (op log included) and records a durable `purged_at` tombstone so still-valid access tokens receive `410 space_purged` instead of re-initializing the space.
 
 ## Develop
 

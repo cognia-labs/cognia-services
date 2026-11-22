@@ -42,13 +42,19 @@ Access tokens for the sync API (`resource=https://sync.cognia.cn`) are ES256
 - `/sign-in`, `/consent`, `/error` and `/signed-out`, served in English or Chinese with a per-request CSP nonce.
 - The apps pass `provider=<id>` on the authorize request, so the sign-in page goes straight to that provider.
 
-**CORS.** Only for `WEB_ORIGINS`, on token, revoke, userinfo, JWKS, discovery and `/api/account/deletion`. Never with credentials.
+**CORS.** Only for `WEB_ORIGINS`, on token, revoke, userinfo, JWKS, discovery, `/api/account/config`, `/api/account/identities`, `/api/account/identities/link`, `/api/account/identities/link/claim` and `/api/account/deletion`. Never with credentials.
+
+**Account configuration & linked sign-ins.**
+
+- `GET /api/account/config` returns the deployment's enabled social `providers` and `coolingOffDays`.
+- `GET`/`DELETE /api/account/identities` lists or removes a linked social sign-in; removing requires a fresh ID token (`auth_time` ≤ 10 minutes) and refuses removing the person's last remaining sign-in (`409 last_identity`).
+- `POST /api/account/identities/link` (with a fresh ID token + PKCE `code_challenge`) and `POST /api/account/identities/link/claim` add a secondary social sign-in via the existing `/api/auth/callback/:provider` redirect URI without weakening unauthenticated sign-in rules, refusing any external account already owned by another `usr_`.
 
 **Account deletion.**
 
 - `GET`/`POST`/`DELETE /api/account/deletion` with a bearer access token.
 - Requesting a deletion also needs an ID token from a sign-in at most 10 minutes old.
-- After a 7-day cooling-off period the hourly cron purges the person: tokens, consents, sessions, linked accounts and the user. The `account_deletion` row stays as the record.
+- After the cooling-off period (`ACCOUNT_DELETION_COOLING_OFF_DAYS`, default 7 days) the hourly cron atomically claims due rows into `purging` (non-cancellable `409 deletion_in_progress`), runs purge hooks, removes tokens, consents, sessions, linked accounts and the user, and marks the row `purged` (retrying failed claims with exponential backoff).
 - First the person's sync space is deleted through the `SYNC_ADMIN` service binding (the sync Worker's `SyncAdmin` entrypoint, `services/sync-server`). Staging and production both bind it. Without the binding no hook runs.
 
 **App returns.**
@@ -134,7 +140,7 @@ curl https://id-staging.cognia.cn/api/auth/jwks        # ES256 keys with alg + k
 
 - **Secret rotation.** Prepend a new version to `BETTER_AUTH_SECRETS` (`"2:<new>,1:<old>"`) and redeploy. New data uses version 2, and data under version 1 still decrypts. Drop the old version only after every session and encrypted JWKS key from it has expired.
 - **Signing keys.** ES256 keys rotate lazily every 30 days. An old key stays in the JWKS for 7 more days, longer than any token it signed (15-minute access tokens, 10-hour ID tokens). Verifiers re-fetch on an unknown `kid`.
-- **Deletion cron.** Runs hourly at minute 17. A failed purge stays `pending` and is retried on the next run; the Worker logs the failure.
+- **Deletion cron.** Runs hourly at minute 17. Claimed due purges stay `purging` on failure and retry with exponential backoff so healthy accounts behind them are not starved; the Worker logs failures.
 - **Rollback.** `wrangler rollback [--env staging]`. Migrations are additive; never edit an applied one.
 - **Misconfiguration.** An invalid variable or secret makes every request answer `503 server_misconfigured`, with the reason in the Worker log, instead of issuing tokens under a wrong issuer.
 

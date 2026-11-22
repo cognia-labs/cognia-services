@@ -1,17 +1,24 @@
 /**
  * `/api/account/deletion` (ADR-0215 §10, grill Q12).
  *
- *   GET     → the person's deletion state
+ *   GET     → the person's deletion state (plus configured `coolingOffDays`)
  *   POST    → start the cooling-off period; body `{ "id_token": "<fresh ID token>" }`
- *   DELETE  → cancel a pending request
+ *   DELETE  → cancel a pending request (409 once `purging` has started)
  *
  * Signing in keeps working during the cooling-off period, so the person can
  * come back and cancel. Cancelling is explicit, never implied by a sign-in.
  */
 
-import { AccountTokenError, bearerToken, verifyAccessToken, verifyFreshIdToken } from "./tokens"
-import { cancelDeletion, getDeletion, requestDeletion, type DeletionRecord } from "./store"
 import type { JSONWebKeySet } from "jose"
+
+import {
+  DeletionConflictError,
+  cancelDeletion,
+  getDeletion,
+  requestDeletion,
+  type DeletionRecord,
+} from "./store"
+import { AccountTokenError, bearerToken, verifyAccessToken, verifyFreshIdToken } from "./tokens"
 
 export interface DeletionRouteDeps {
   db: D1Database
@@ -23,15 +30,29 @@ export interface DeletionRouteDeps {
 }
 
 export interface DeletionState {
-  status: "none" | "pending" | "cancelled"
+  status: "none" | "pending" | "purging" | "cancelled"
   requestedAt?: string
   purgeAfter?: string
+  coolingOffDays: number
 }
 
-function stateOf(record: DeletionRecord | null): DeletionState {
-  if (!record || record.status === "purged") return { status: "none" }
-  if (record.status === "cancelled") return { status: "cancelled" }
-  return { status: "pending", requestedAt: record.requestedAt, purgeAfter: record.purgeAfter }
+function stateOf(record: DeletionRecord | null, coolingOffDays: number): DeletionState {
+  if (!record || record.status === "purged") return { status: "none", coolingOffDays }
+  if (record.status === "cancelled") return { status: "cancelled", coolingOffDays }
+  if (record.status === "purging") {
+    return {
+      status: "purging",
+      requestedAt: record.requestedAt,
+      purgeAfter: record.purgeAfter,
+      coolingOffDays,
+    }
+  }
+  return {
+    status: "pending",
+    requestedAt: record.requestedAt,
+    purgeAfter: record.purgeAfter,
+    coolingOffDays,
+  }
 }
 
 function json(body: unknown, status = 200): Response {
@@ -62,10 +83,12 @@ export async function handleDeletionRequest(
       issuer: deps.issuer,
       audience: deps.audience,
     })
-    if (method === "GET") return json(stateOf(await getDeletion(deps.db, userId)))
+    if (method === "GET") {
+      return json(stateOf(await getDeletion(deps.db, userId), deps.coolingOffDays))
+    }
     if (method === "DELETE") {
       await cancelDeletion(deps.db, userId, now)
-      return json(stateOf(await getDeletion(deps.db, userId)))
+      return json(stateOf(await getDeletion(deps.db, userId), deps.coolingOffDays))
     }
     let body: unknown
     try {
@@ -83,8 +106,13 @@ export async function handleDeletionRequest(
       { jwks, issuer: deps.issuer },
       Math.floor(now.getTime() / 1000)
     )
-    return json(stateOf(await requestDeletion(deps.db, userId, now, deps.coolingOffDays)))
+    return json(
+      stateOf(await requestDeletion(deps.db, userId, now, deps.coolingOffDays), deps.coolingOffDays)
+    )
   } catch (error) {
+    if (error instanceof DeletionConflictError) {
+      return oauthError(409, error.code, error.message)
+    }
     if (error instanceof AccountTokenError) {
       return error.status === 401
         ? oauthError(401, "invalid_token", error.message)

@@ -113,6 +113,7 @@ function proofRefusal(error: unknown): SyncHttpError {
 }
 
 export class SyncSpace extends DurableObject<Env> {
+  private static readonly PURGED_KEY = "purged_at"
   private readonly store: SpaceStore
   private migrated = false
   /** The folded registry; undefined until loaded, null for an empty space. */
@@ -134,6 +135,13 @@ export class SyncSpace extends DurableObject<Env> {
     return result
   }
 
+  private async assertNotPurged(): Promise<void> {
+    const purgedAt = await this.ctx.storage.get<number>(SyncSpace.PURGED_KEY)
+    if (purgedAt !== undefined) {
+      throw new SyncHttpError(410, "space_purged", "this account's sync space was deleted")
+    }
+  }
+
   private ensureSchema(): void {
     if (this.migrated) return
     this.store.migrate()
@@ -149,6 +157,7 @@ export class SyncSpace extends DurableObject<Env> {
   private guarded(call: SpaceCall, step: () => Promise<SpaceReply>): Promise<SpaceReply> {
     return this.serial(async () => {
       try {
+        if (call.route !== "health") await this.assertNotPurged()
         this.ensureSchema()
         this.bindSpace(call.spaceId)
         return await step()
@@ -187,7 +196,7 @@ export class SyncSpace extends DurableObject<Env> {
     }
   }
 
-  /** Deletes everything this space holds (account deletion, via `SyncAdmin`). */
+  /** Deletes everything this space holds and leaves a tombstone so live tokens cannot re-seed it. */
   purge(): Promise<void> {
     return this.serial(async () => {
       this.closeSockets(null, 1000, "the account was deleted")
@@ -195,6 +204,7 @@ export class SyncSpace extends DurableObject<Env> {
       this.waiters.clear()
       await this.ctx.storage.deleteAlarm()
       await this.ctx.storage.deleteAll()
+      await this.ctx.storage.put(SyncSpace.PURGED_KEY, Date.now())
       this.migrated = false
       this.registryState = undefined
     })
@@ -202,6 +212,7 @@ export class SyncSpace extends DurableObject<Env> {
 
   override alarm(): Promise<void> {
     return this.serial(async () => {
+      if ((await this.ctx.storage.get<number>(SyncSpace.PURGED_KEY)) !== undefined) return
       this.ensureSchema()
       const now = Date.now()
       this.store.expireDue(now)
@@ -699,6 +710,9 @@ export class SyncSpace extends DurableObject<Env> {
     const refused = (status: number, error: string, message: string) =>
       Response.json({ error, message }, { status })
     return this.serial(async () => {
+      if ((await this.ctx.storage.get<number>(SyncSpace.PURGED_KEY)) !== undefined) {
+        return refused(410, "space_purged", "this account's sync space was deleted")
+      }
       this.ensureSchema()
       if (this.store.meta("space_id") !== spaceId)
         return refused(401, "bad_ticket", "no such socket ticket")

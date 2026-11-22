@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
-import { call, signInAndGetTokens } from "../../test/helpers"
+import { call, signInAndGetTokens, testEnv } from "../../test/helpers"
+import { claimDueDeletions, requestDeletion } from "./store"
 
 function deletion(method: string, accessToken?: string, body?: unknown, origin?: string) {
   return call("/api/account/deletion", {
@@ -22,9 +23,18 @@ describe("/api/account/deletion", () => {
     expect((await deletion("GET", "not.a.token")).status).toBe(401)
   })
 
-  it("reports, requests and cancels a deletion for the signed-in person", async () => {
+  it("reports, requests and cancels a deletion for the signed-in person, including coolingOffDays", async () => {
     const { tokens } = await signInAndGetTokens()
-    expect(await (await deletion("GET", tokens.access_token)).json()).toEqual({ status: "none" })
+    expect(await (await deletion("GET", tokens.access_token)).json()).toEqual({
+      status: "none",
+      coolingOffDays: 7,
+    })
+
+    // Cancelling before any request exists reports status: "none" (F10).
+    expect(await (await deletion("DELETE", tokens.access_token)).json()).toEqual({
+      status: "none",
+      coolingOffDays: 7,
+    })
 
     const requested = await deletion("POST", tokens.access_token, { id_token: tokens.id_token })
     expect(requested.status).toBe(200)
@@ -32,14 +42,39 @@ describe("/api/account/deletion", () => {
       status: string
       purgeAfter: string
       requestedAt: string
+      coolingOffDays: number
     }
     expect(state.status).toBe("pending")
+    expect(state.coolingOffDays).toBe(7)
     const coolingOff = Date.parse(state.purgeAfter) - Date.parse(state.requestedAt)
     expect(coolingOff).toBe(7 * 24 * 60 * 60 * 1000)
 
     expect(await (await deletion("DELETE", tokens.access_token)).json()).toEqual({
       status: "cancelled",
+      coolingOffDays: 7,
     })
+  })
+
+  it("reports status purging and refuses DELETE or POST with 409 once purging starts", async () => {
+    const { userId, tokens } = await signInAndGetTokens()
+    const now = new Date()
+    await requestDeletion(testEnv.DB, userId, new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000), 7)
+    await claimDueDeletions(testEnv.DB, now, 10)
+
+    const getRes = await deletion("GET", tokens.access_token)
+    expect(getRes.status).toBe(200)
+    expect(await getRes.json()).toMatchObject({
+      status: "purging",
+      coolingOffDays: 7,
+    })
+
+    const cancelRes = await deletion("DELETE", tokens.access_token)
+    expect(cancelRes.status).toBe(409)
+    expect(await cancelRes.json()).toMatchObject({ error: "deletion_in_progress" })
+
+    const postRes = await deletion("POST", tokens.access_token, { id_token: tokens.id_token })
+    expect(postRes.status).toBe(409)
+    expect(await postRes.json()).toMatchObject({ error: "deletion_in_progress" })
   })
 
   it("refuses to start a deletion without a fresh ID token of the same person", async () => {
@@ -59,6 +94,7 @@ describe("/api/account/deletion", () => {
     ).toBe(401)
     expect(await (await deletion("GET", ada.tokens.access_token)).json()).toEqual({
       status: "none",
+      coolingOffDays: 7,
     })
   })
 

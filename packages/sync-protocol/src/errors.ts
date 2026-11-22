@@ -7,6 +7,7 @@ export type SyncErrorCode =
   | "device_unknown"
   | "space_exists"
   | "space_empty"
+  | "space_purged"
   | "head_moved"
   | "invalid_entry"
   | "envelopes_incomplete"

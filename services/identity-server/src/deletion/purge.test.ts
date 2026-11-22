@@ -3,7 +3,14 @@ import { describe, expect, it, vi } from "vitest"
 import { call, signInAndGetTokens, SYNC_AUDIENCE, testEnv } from "../../test/helpers"
 import { runScheduled } from "../index"
 import { purgeDueDeletions, purgeHooksFor } from "./purge"
-import { getDeletion, requestDeletion } from "./store"
+import {
+  DeletionConflictError,
+  INITIAL_PURGE_BACKOFF_MS,
+  cancelDeletion,
+  getDeletion,
+  markPurged,
+  requestDeletion,
+} from "./store"
 
 async function rowCount(table: string, userId: string): Promise<number> {
   const column = table === "user" ? "id" : "userId"
@@ -74,16 +81,113 @@ describe("purgeDueDeletions", () => {
     expect(refresh.ok).toBe(false)
   })
 
-  it("leaves a request pending when a step fails, so the next run retries", async () => {
+  it("keeps a failed due purge in non-cancellable purging with backoff and finishes on retry", async () => {
     const { userId } = await signInAndGetTokens()
-    await requestDeletion(testEnv.DB, userId, new Date(Date.now() - 8 * 24 * 60 * 60 * 1000), 7)
+    const now = new Date()
+    await requestDeletion(testEnv.DB, userId, new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000), 7)
+
+    let syncPurged = false
+    const firstRun = await purgeDueDeletions({
+      db: testEnv.DB,
+      deleteUser: async () => {
+        throw new Error("d1 transient write failure")
+      },
+      hooks: [
+        async () => {
+          syncPurged = true
+        },
+      ],
+      now: () => now,
+    })
+    expect(syncPurged).toBe(true)
+    expect(firstRun.failed).toEqual([{ userId, error: "d1 transient write failure" }])
+    const afterFailure = await getDeletion(testEnv.DB, userId)
+    expect(afterFailure).toMatchObject({
+      status: "purging",
+      attemptCount: 1,
+      lastError: "d1 transient write failure",
+    })
+    expect(await rowCount("user", userId)).toBe(1)
+
+    // Partial purge cannot be cancelled!
+    await expect(cancelDeletion(testEnv.DB, userId, now)).rejects.toBeInstanceOf(
+      DeletionConflictError
+    )
+
+    // Retrying after backoff completes the purge.
+    const retryAt = new Date(now.getTime() + INITIAL_PURGE_BACKOFF_MS + 1_000)
+    const secondRun = await purgeDueDeletions({
+      db: testEnv.DB,
+      deleteUser: async (id) => {
+        await testEnv.DB.prepare('DELETE FROM "user" WHERE "id" = ?').bind(id).run()
+      },
+      now: () => retryAt,
+    })
+    expect(secondRun.purged).toContain(userId)
+    expect(await getDeletion(testEnv.DB, userId)).toMatchObject({ status: "purged" })
+  })
+
+  it("refuses DELETE /api/account/deletion while purge is mid-flight (F6 race)", async () => {
+    const { userId, tokens } = await signInAndGetTokens()
+    const now = new Date()
+    await requestDeletion(testEnv.DB, userId, new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000), 7)
+
+    let cancelStatusDuringPurge = 0
+    const report = await purgeDueDeletions({
+      db: testEnv.DB,
+      hooks: [
+        async () => {
+          const response = await call("/api/account/deletion", {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${tokens.access_token}` },
+          })
+          cancelStatusDuringPurge = response.status
+        },
+      ],
+      deleteUser: async (id) => {
+        await testEnv.DB.prepare('DELETE FROM "user" WHERE "id" = ?').bind(id).run()
+      },
+      now: () => now,
+    })
+
+    expect(cancelStatusDuringPurge).toBe(409)
+    expect(report.purged).toContain(userId)
+    expect(await getDeletion(testEnv.DB, userId)).toMatchObject({ status: "purged" })
+  })
+
+  it("never lets a cancelled-and-reopened request with a future cooling-off date be purged early (F6 re-request race)", async () => {
+    const { userId } = await signInAndGetTokens()
+    const now = new Date()
+    const oldRequest = await requestDeletion(
+      testEnv.DB,
+      userId,
+      new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000),
+      7
+    )
+    // User cancels before cron runs, then submits a new deletion request with a fresh 7-day window.
+    await cancelDeletion(testEnv.DB, userId, now)
+    const reopened = await requestDeletion(testEnv.DB, userId, now, 7)
+    expect(reopened.requestId).not.toBe(oldRequest.requestId)
+
+    // Cron runs now: must not touch the reopened request.
     const report = await purgeDueDeletions({
       db: testEnv.DB,
       deleteUser: vi.fn(),
-      hooks: [async () => Promise.reject(new Error("sync space unreachable"))],
+      now: () => now,
     })
-    expect(report.failed).toEqual([{ userId, error: "sync space unreachable" }])
-    expect(await getDeletion(testEnv.DB, userId)).toMatchObject({ status: "pending" })
+    expect(report.purged).not.toContain(userId)
+
+    // Even a stale worker holding the old requestId + fake leaseId cannot mark the reopened row purged.
+    expect(
+      await markPurged(testEnv.DB, userId, now, {
+        requestId: oldRequest.requestId,
+        leaseId: "stale-lease",
+      })
+    ).toBe(false)
+    expect(await getDeletion(testEnv.DB, userId)).toMatchObject({
+      status: "pending",
+      requestId: reopened.requestId,
+    })
     expect(await rowCount("user", userId)).toBe(1)
   })
 
@@ -103,5 +207,31 @@ describe("the scheduled handler", () => {
     expect(report.purged).toContain(userId)
     expect(await rowCount("user", userId)).toBe(0)
     expect(await rowCount("session", userId)).toBe(0)
+  })
+
+  it("still purges due accounts when ephemeral table cleanup fails (F12)", async () => {
+    const { userId } = await signInAndGetTokens()
+    await requestDeletion(testEnv.DB, userId, new Date(Date.now() - 8 * 24 * 60 * 60 * 1000), 7)
+
+    const originalPrepare = testEnv.DB.prepare.bind(testEnv.DB)
+    const spy = vi.spyOn(testEnv.DB, "prepare").mockImplementation((query: string) => {
+      if (query.includes('"app_return"')) {
+        return {
+          bind: () => ({
+            run: async () => {
+              throw new Error("app_return cleanup failed")
+            },
+          }),
+        } as unknown as D1PreparedStatement
+      }
+      return originalPrepare(query)
+    })
+    try {
+      const report = await runScheduled(testEnv)
+      expect(report.purged).toContain(userId)
+      expect(await rowCount("user", userId)).toBe(0)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

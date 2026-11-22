@@ -2,12 +2,19 @@
  * CORS for the official web app (ADR-0215 §2). Better Auth emits none.
  *
  * A browser SPA on one of `WEB_ORIGINS` exchanges codes, refreshes and revokes
- * tokens, reads UserInfo and the JWKS, and manages account deletion across
- * origins. Only those routes answer cross-origin, only for those exact
- * origins, and never with credentials: the SPA authenticates with PKCE and
- * bearer tokens, not with this site's cookies.
+ * tokens, reads UserInfo, public account configuration and the JWKS, and
+ * manages linked sign-ins and account deletion across origins. Only those
+ * routes answer cross-origin, only for those exact origins, and never with
+ * credentials: the SPA authenticates with PKCE and bearer tokens, not with
+ * this site's cookies.
  */
 
+import { ACCOUNT_CONFIG_PATH } from "./account-config"
+import {
+  ACCOUNT_IDENTITIES_LINK_CLAIM_PATH,
+  ACCOUNT_IDENTITIES_LINK_PATH,
+  ACCOUNT_IDENTITIES_PATH,
+} from "./account-links"
 import { AUTH_BASE_PATH } from "./config"
 
 export const ACCOUNT_DELETION_PATH = "/api/account/deletion"
@@ -19,7 +26,11 @@ const CORS_PATHS = new Set([
   `${AUTH_BASE_PATH}/jwks`,
   `${AUTH_BASE_PATH}/.well-known/openid-configuration`,
   `${AUTH_BASE_PATH}/.well-known/oauth-authorization-server`,
+  ACCOUNT_CONFIG_PATH,
   ACCOUNT_DELETION_PATH,
+  ACCOUNT_IDENTITIES_PATH,
+  ACCOUNT_IDENTITIES_LINK_PATH,
+  ACCOUNT_IDENTITIES_LINK_CLAIM_PATH,
 ])
 
 const ALLOWED_METHODS = "GET, POST, DELETE, OPTIONS"

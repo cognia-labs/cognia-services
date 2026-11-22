@@ -3,9 +3,12 @@
  *
  *   /sign-in, /consent, /error, /signed-out   hosted pages
  *   /api/auth/*                               Better Auth, behind the route allowlist
+ *   /api/account/config                       enabled sign-in providers & cooling-off window
+ *   /api/account/identities                   list / unlink backup sign-in methods
+ *   /api/account/identities/link(/claim)      explicit secondary social-provider linking
  *   /api/account/deletion                     account deletion (src/deletion/)
  *   /api/app-return/claim                     the app claiming a code another app kept (src/app-return.ts)
- *   cron                                      purge accounts past their cooling-off period and stale app returns
+ *   cron                                      purge accounts past their cooling-off period and stale ephemeral rows
  *
  * One Better Auth instance per isolate: constructing it seeds the sync
  * resource into D1, which must not happen on every request.
@@ -14,6 +17,17 @@
 import { waitUntil } from "cloudflare:workers"
 import type { JSONWebKeySet } from "jose"
 
+import { ACCOUNT_CONFIG_PATH, handleAccountConfigRequest } from "./account-config"
+import {
+  ACCOUNT_IDENTITIES_LINK_CLAIM_PATH,
+  ACCOUNT_IDENTITIES_LINK_PATH,
+  ACCOUNT_IDENTITIES_PATH,
+  handleAccountIdentitiesRequest,
+  handleAccountIdentityLinkClaim,
+  handleAccountIdentityLinkStart,
+  maybeHandleAccountIdentityLinkCallback,
+  purgeExpiredLinkIntents,
+} from "./account-links"
 import {
   APP_RETURN_CLAIM_PATH,
   handleAppReturnClaim,
@@ -24,16 +38,16 @@ import {
 import { createAuth, type Auth } from "./auth"
 import { ConfigError, readConfig, type IdentityConfig } from "./config"
 import { ACCOUNT_DELETION_PATH, isCorsPath, preflightResponse, withCors } from "./cors"
-import { handleDeletionRequest } from "./deletion/routes"
 import { purgeDueDeletions, purgeHooksFor } from "./deletion/purge"
+import { handleDeletionRequest } from "./deletion/routes"
 import type { Env } from "./env"
 import { reconcileWebClient } from "./first-party-clients"
 import { consentPage } from "./pages/consent"
+import { isBrowserNavigation, isNativeAppRedirect, returnToAppPage } from "./pages/return-to-app"
 import { signInPage } from "./pages/sign-in"
 import { errorPage, signedOutPage } from "./pages/status-pages"
 import { mintAppleClientSecret } from "./providers/apple-secret"
 import { normalizeRevocation, REVOKE_PATH } from "./revocation"
-import { isBrowserNavigation, isNativeAppRedirect, returnToAppPage } from "./pages/return-to-app"
 import { isAllowedAuthRoute } from "./route-allowlist"
 import { serveOwnJwks } from "./self-jwks"
 
@@ -92,6 +106,10 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (pathname === "/signed-out") return signedOutPage(request)
   }
 
+  if (pathname === ACCOUNT_CONFIG_PATH) {
+    return withCors(handleAccountConfigRequest(request, config), request, config.webOrigins)
+  }
+
   if (pathname === ACCOUNT_DELETION_PATH) {
     const auth = await authFor(config, env)
     const response = await handleDeletionRequest(request, {
@@ -104,6 +122,27 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return withCors(response, request, config.webOrigins)
   }
 
+  if (
+    pathname === ACCOUNT_IDENTITIES_PATH ||
+    pathname === ACCOUNT_IDENTITIES_LINK_PATH ||
+    pathname === ACCOUNT_IDENTITIES_LINK_CLAIM_PATH
+  ) {
+    const auth = await authFor(config, env)
+    const deps = {
+      db: env.DB,
+      config,
+      auth,
+      jwks: () => jwksOf(auth),
+    }
+    const response =
+      pathname === ACCOUNT_IDENTITIES_PATH
+        ? await handleAccountIdentitiesRequest(request, deps)
+        : pathname === ACCOUNT_IDENTITIES_LINK_PATH
+          ? await handleAccountIdentityLinkStart(request, deps)
+          : await handleAccountIdentityLinkClaim(request, deps)
+    return withCors(response, request, config.webOrigins)
+  }
+
   // The app finishing a sign-in another app ran (src/app-return.ts).
   if (pathname === APP_RETURN_CLAIM_PATH) return handleAppReturnClaim(request, env.DB, Date.now())
 
@@ -111,6 +150,12 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   await reconcileWebClient(env.DB, config.webOrigins)
   await recordAppAuthorize(env.DB, request, Date.now())
   const auth = await authFor(config, env)
+  const linkCallback = await maybeHandleAccountIdentityLinkCallback(request, {
+    db: env.DB,
+    config,
+    auth,
+  })
+  if (linkCallback) return linkCallback
   const handled = await auth.handler(request)
   const location = handled.headers.get("location")
   if (isNativeAppRedirect(location)) await recordAppReturn(env.DB, location, Date.now())
@@ -129,7 +174,16 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 }
 
 export async function runScheduled(env: Env, now: Date = new Date()) {
-  await purgeExpiredAppReturns(env.DB, now.getTime())
+  try {
+    await purgeExpiredAppReturns(env.DB, now.getTime())
+  } catch (error) {
+    console.error("[identity] failed to purge expired app returns", error)
+  }
+  try {
+    await purgeExpiredLinkIntents(env.DB, now.getTime())
+  } catch (error) {
+    console.error("[identity] failed to purge expired account link intents", error)
+  }
   const config = readConfig(env)
   const auth = await authFor(config, env)
   const context = await auth.$context

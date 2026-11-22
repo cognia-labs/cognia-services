@@ -47,6 +47,17 @@ const en = {
     "If Cognia did not open, use the button above. You can close this page afterwards.",
   "signedOut.title": "You are signed out",
   "signedOut.body": "You can close this window and return to Cognia.",
+  "link.doneTitle": "Sign-in method added",
+  "link.doneBody":
+    "{provider} can now be used to sign in to your Cognia account. You can close this window and return to Cognia.",
+  "link.failedTitle": "Could not add sign-in method",
+  "link.error.alreadyLinked": "That {provider} account already belongs to another Cognia account.",
+  "link.error.providerAlreadyLinked":
+    "Your Cognia account already has another {provider} sign-in linked.",
+  "link.error.cancelled": "Linking was cancelled.",
+  "link.error.expired": "Linking took too long or expired. Start again from Cognia.",
+  "link.error.generic":
+    "Something went wrong while linking this sign-in method. Return to Cognia and try again.",
 } as const
 
 export type MessageKey = keyof typeof en
@@ -91,6 +102,14 @@ const zh: Record<MessageKey, string> = {
   "return.hint": "如果 Cognia 没有打开，请点击上方按钮。之后可以关闭此页面。",
   "signedOut.title": "你已退出登录",
   "signedOut.body": "可以关闭此窗口并返回 Cognia。",
+  "link.doneTitle": "已添加登录方式",
+  "link.doneBody": "现在可以使用{provider}登录你的 Cognia 账号。可以关闭此窗口并返回 Cognia。",
+  "link.failedTitle": "未能添加登录方式",
+  "link.error.alreadyLinked": "该{provider}账号已绑定到另一个 Cognia 账号。",
+  "link.error.providerAlreadyLinked": "你的 Cognia 账号已绑定了另一个{provider}登录方式。",
+  "link.error.cancelled": "已取消关联。",
+  "link.error.expired": "关联超时或已失效，请回到 Cognia 重新发起。",
+  "link.error.generic": "关联此登录方式时出了点问题，请回到 Cognia 重试。",
 }
 
 export const MESSAGES: Record<Locale, Record<MessageKey, string>> = { en, zh }

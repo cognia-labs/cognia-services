@@ -272,7 +272,7 @@ describe("account deletion", () => {
     await purgeSpaceOf(testEnv, space.person.userId)
     await until(() => closed)
     expect((await space.person.json("GET", "/v1/ops", { device: space.first })).body.error).toBe(
-      "space_empty"
+      "space_purged"
     )
   })
 })
