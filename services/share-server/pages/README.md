@@ -37,10 +37,12 @@ pnpm build
 wrangler pages deploy out --project-name cognia-share-viewer
 ```
 
-Bind the Pages project to `share.cognia.cn`. The Worker route
-`share.cognia.cn/v1/*` (see `../worker/wrangler.toml`) takes precedence over the
-Pages project on that path, so `/v1/*` hits the API and everything else
-(including `/share/view`) is served by Pages.
+Bind the Pages project to `share.cognia.cn`. The Worker routes
+`share.cognia.cn/v1/*` and `share.cognia.cn/.well-known/assetlinks.json` (see
+`../worker/wrangler.toml`) take precedence over the Pages project on those
+paths, so `/v1/*` hits the API, the Android App Links statement comes from the
+Worker, and everything else (including `/share/view` and `/pair`) is served by
+Pages.
 
 ## Notes
 

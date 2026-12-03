@@ -16,6 +16,7 @@ import {
   validateCommit,
   verifyTicket,
 } from "./blobs"
+import { ASSET_LINKS_PATH, assetLinksStatement, parseAndroidCertFingerprints } from "./app-links"
 
 // Cloudflare Worker for the cognia public share service (zero-knowledge).
 //
@@ -58,6 +59,13 @@ export interface Env {
    * uploads and downloads answer 503 and reads issue no ticket.
    */
   SHARE_TICKET_KEY?: string
+  /**
+   * SHA-256 fingerprints of the Android app's signing certificates, comma or
+   * whitespace separated, served in `/.well-known/assetlinks.json` so the app
+   * opens this host's share and pairing links (`./app-links.ts`). Unset means
+   * the host claims no app: that path answers 404.
+   */
+  SHARE_ANDROID_CERT_SHA256?: string
 }
 
 /** One blob's accounting, kept in the share's Durable Object as `blob:<id>`. */
@@ -998,6 +1006,29 @@ export class ShareLifecycle extends DurableObject<Env> {
   }
 }
 
+/**
+ * The Android App Links statement. Android fetches it with a plain GET and
+ * accepts it only as a 200 `application/json` answer without redirects.
+ */
+function assetLinks(request: Request, env: Env): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return json({ error: "method not allowed" }, 405)
+  }
+  let fingerprints: string[] | null
+  try {
+    fingerprints = parseAndroidCertFingerprints(env.SHARE_ANDROID_CERT_SHA256)
+  } catch {
+    return json({ error: "android app links are misconfigured" }, 500)
+  }
+  if (!fingerprints) return json({ error: "not found" }, 404)
+  const response = json(assetLinksStatement(fingerprints), 200, {
+    "Cache-Control": "public, max-age=3600",
+  })
+  return request.method === "HEAD"
+    ? new Response(null, { status: 200, headers: response.headers })
+    : response
+}
+
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     if (request.method === "OPTIONS") {
@@ -1006,6 +1037,8 @@ export default {
 
     const url = new URL(request.url)
     const { pathname } = url
+
+    if (pathname === ASSET_LINKS_PATH) return assetLinks(request, env)
 
     // API surface.
     if (pathname === "/v1/share" && request.method === "POST") {
@@ -1082,7 +1115,7 @@ export default {
 
     // Everything else is not ours. The viewer is now the app's own
     // `/share/view` route served by Cloudflare Pages (ADR-0037 Phase 4); this
-    // Worker is a pure JSON API scoped to `/v1/*`.
+    // Worker is a JSON API scoped to `/v1/*`, plus the App Links statement.
     return json({ error: "not found" }, 404)
   },
 } satisfies ExportedHandler<Env>

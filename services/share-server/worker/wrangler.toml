@@ -15,6 +15,10 @@
 #   wrangler secret put SHARE_TICKET_KEY     (64 hex chars; ADR-0222 file
 #                                             read tickets — without it shares
 #                                             carry no files)
+#   wrangler secret put SHARE_ANDROID_CERT_SHA256
+#                                            (the release signing certificate's
+#                                             SHA-256, comma separated when
+#                                             several; Android App Links)
 # then paste the KV namespace id below.
 name = "cognia-share"
 main = "src/index.ts"
@@ -28,7 +32,16 @@ compatibility_flags = ["nodejs_compat"]
 # `custom_domain = true`; bind via `zone_name` instead. Keep the host in sync
 # with the app's `NEXT_PUBLIC_SHARE_URL` / `DEFAULT_SHARE_URL`
 # (the app's lib/share/config.ts). Comment out to deploy to the *.workers.dev subdomain.
-routes = [{ pattern = "share.cognia.cn/v1/*", zone_name = "cognia.cn" }]
+#
+# The second route hands the Worker one more path: the Android App Links
+# statement (src/app-links.ts), which Android fetches from the host before it
+# lets the app open share and pairing links. Its certificate fingerprints come
+# from `wrangler secret put SHARE_ANDROID_CERT_SHA256`; without it that path
+# answers 404 and the app's links open in the browser.
+routes = [
+  { pattern = "share.cognia.cn/v1/*", zone_name = "cognia.cn" },
+  { pattern = "share.cognia.cn/.well-known/assetlinks.json", zone_name = "cognia.cn" },
+]
 
 [[r2_buckets]]
 binding = "SHARE_BUCKET"

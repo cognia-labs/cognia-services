@@ -12,15 +12,16 @@ of the app's pnpm workspace — install with `pnpm install`.
 
 ## API
 
-| Method   | Path                       | Auth   | Purpose                                                                               |
-| -------- | -------------------------- | ------ | ------------------------------------------------------------------------------------- |
-| `POST`   | `/v1/share`                | Bearer | Store an envelope, return `{ code, ownerToken, expiresAt }`                           |
-| `GET`    | `/v1/share/:code`          | public | Return `{ envelope }`; enforces TTL / max-views / burn                                |
-| `GET`    | `/v1/share/:code/metadata` | public | Return `{ passphrase, burnAfterRead, maxViews?, expiresAt? }` without spending a view |
-| `GET`    | `/v1/share/:code/stats`    | Owner  | Owner view counts via `X-Owner-Token`; legacy rows fall back to Bearer                |
-| `PATCH`  | `/v1/share/:code`          | Owner  | Renew with `{ ttlSeconds }`, return `{ expiresAt? }`; never shorten existing expiry   |
-| `DELETE` | `/v1/share/:code`          | Owner  | Revoke via `X-Owner-Token`; unknown codes return `204`                                |
-| `*`      | (anything else)            | public | `404` — the viewer is the app's own `/share/view` route on Cloudflare Pages           |
+| Method   | Path                           | Auth   | Purpose                                                                               |
+| -------- | ------------------------------ | ------ | ------------------------------------------------------------------------------------- |
+| `POST`   | `/v1/share`                    | Bearer | Store an envelope, return `{ code, ownerToken, expiresAt }`                           |
+| `GET`    | `/v1/share/:code`              | public | Return `{ envelope }`; enforces TTL / max-views / burn                                |
+| `GET`    | `/v1/share/:code/metadata`     | public | Return `{ passphrase, burnAfterRead, maxViews?, expiresAt? }` without spending a view |
+| `GET`    | `/v1/share/:code/stats`        | Owner  | Owner view counts via `X-Owner-Token`; legacy rows fall back to Bearer                |
+| `PATCH`  | `/v1/share/:code`              | Owner  | Renew with `{ ttlSeconds }`, return `{ expiresAt? }`; never shorten existing expiry   |
+| `DELETE` | `/v1/share/:code`              | Owner  | Revoke via `X-Owner-Token`; unknown codes return `204`                                |
+| `GET`    | `/.well-known/assetlinks.json` | public | Android App Links statement for `com.cognia.mobile`; `404` until configured           |
+| `*`      | (anything else)                | public | `404` — the viewer is the app's own `/share/view` route on Cloudflare Pages           |
 
 Omitted create TTL uses the configured maximum (30 days by default). Renewal
 keeps the later of the current expiry and the capped requested window from now;
@@ -47,6 +48,17 @@ envelope read returns (`GET …/:blobId/:index`). Limits come from the shared
 `../share-constants.json`. Without `SHARE_TICKET_KEY` the Worker refuses blob
 routes with `503`, so shares carry no files.
 
+The Android app opens this host's share links (`/share/view`) and pairing
+links (`/pair`) itself once Android has verified the host: it fetches
+`/.well-known/assetlinks.json`, which this Worker serves from the
+`SHARE_ANDROID_CERT_SHA256` secret, the SHA-256 fingerprint of the release
+signing certificate (the same value as the app's `ANDROID_SIGNING_CERT_SHA256`
+release secret; list several, comma separated, when Play App Signing or a key
+rotation adds one). Without it the path answers `404`, a malformed value
+answers `500` rather than publishing a statement that verifies nothing, and
+the links open in the browser. Only this Worker serves the statement: the
+self-hosted Rust server has no Android app of its own to vouch for.
+
 ## Develop & test
 
 ```bash
@@ -63,10 +75,12 @@ wrangler r2 bucket create cognia-shares
 wrangler kv namespace create SHARE_KV        # paste the id into wrangler.toml
 wrangler secret put SHARE_UPLOAD_SECRET      # the bearer the app stores in its keyring
 wrangler secret put SHARE_TICKET_KEY         # 64 hex chars; signs file read tickets (ADR-0222)
+wrangler secret put SHARE_ANDROID_CERT_SHA256 # release signing certificate SHA-256 (Android App Links)
 wrangler deploy
 ```
 
-The Worker is a pure JSON API scoped to `share.cognia.cn/v1/*`. The **viewer**
+The Worker is a JSON API scoped to `share.cognia.cn/v1/*`, plus the App Links
+statement at `share.cognia.cn/.well-known/assetlinks.json`. The **viewer**
 is the app's own `/share/view` route, deployed as a Cloudflare Pages static
 export on the same host (`pages/README.md`) — Pages serves everything except
 `/v1/*`, which this Worker route intercepts.

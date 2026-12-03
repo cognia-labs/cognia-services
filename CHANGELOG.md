@@ -6,6 +6,12 @@ Workers deploy on their own; the app pins commits, not versions. See
 
 ## Unreleased
 
+- Share Worker: serves the Android App Links statement at
+  `share.cognia.cn/.well-known/assetlinks.json` (a second Worker route), so the
+  Cognia Android app can open the host's `/share/view` and `/pair` links itself.
+  The certificate fingerprints come from the new `SHARE_ANDROID_CERT_SHA256`
+  secret; without it the path answers 404, and a malformed value answers 500.
+  Deploying it needs that secret set and the Worker redeployed.
 - Sync protocol: settings keys can merge by property (§7.2, §9). Each changed
   property of such a key travels in its own field `value.<property>`, so two
   devices that change different properties at once both keep their change;
