@@ -31,23 +31,23 @@ interface RouteSpec {
 }
 
 export const ROUTES: readonly RouteSpec[] = [
-  { method: "GET", path: "/v1/health", name: "health" },
-  { method: "GET", path: "/v1/space", name: "space" },
-  { method: "POST", path: "/v1/space/genesis", name: "genesis" },
-  { method: "GET", path: "/v1/registry", name: "registry.read" },
-  { method: "POST", path: "/v1/registry", name: "registry.append" },
-  { method: "GET", path: "/v1/envelopes/self", name: "envelopes.self" },
-  { method: "GET", path: "/v1/envelopes/recovery", name: "envelopes.recovery" },
-  { method: "GET", path: "/v1/enroll/requests", name: "requests.list" },
-  { method: "POST", path: "/v1/enroll/requests", name: "requests.create" },
-  { method: "GET", path: "/v1/enroll/requests/:id", name: "requests.get" },
-  { method: "DELETE", path: "/v1/enroll/requests/:id", name: "requests.cancel" },
-  { method: "POST", path: "/v1/enroll/requests/:id/nonce", name: "requests.nonce" },
-  { method: "POST", path: "/v1/enroll/requests/:id/reveal", name: "requests.reveal" },
-  { method: "POST", path: "/v1/enroll/requests/:id/deny", name: "requests.deny" },
-  { method: "POST", path: "/v1/ops", name: "ops.push" },
-  { method: "GET", path: "/v1/ops", name: "ops.pull" },
-  { method: "POST", path: "/v1/socket/ticket", name: "socket.ticket" },
+  { method: "GET", path: "/health", name: "health" },
+  { method: "GET", path: "/space", name: "space" },
+  { method: "POST", path: "/space/genesis", name: "genesis" },
+  { method: "GET", path: "/registry", name: "registry.read" },
+  { method: "POST", path: "/registry", name: "registry.append" },
+  { method: "GET", path: "/envelopes/self", name: "envelopes.self" },
+  { method: "GET", path: "/envelopes/recovery", name: "envelopes.recovery" },
+  { method: "GET", path: "/enroll/requests", name: "requests.list" },
+  { method: "POST", path: "/enroll/requests", name: "requests.create" },
+  { method: "GET", path: "/enroll/requests/:id", name: "requests.get" },
+  { method: "DELETE", path: "/enroll/requests/:id", name: "requests.cancel" },
+  { method: "POST", path: "/enroll/requests/:id/nonce", name: "requests.nonce" },
+  { method: "POST", path: "/enroll/requests/:id/reveal", name: "requests.reveal" },
+  { method: "POST", path: "/enroll/requests/:id/deny", name: "requests.deny" },
+  { method: "POST", path: "/ops", name: "ops.push" },
+  { method: "GET", path: "/ops", name: "ops.pull" },
+  { method: "POST", path: "/socket/ticket", name: "socket.ticket" },
 ]
 
 /**
@@ -55,7 +55,7 @@ export const ROUTES: readonly RouteSpec[] = [
  * a bearer token on a WebSocket, so it presents a single-use ticket instead,
  * and the space it names checks it.
  */
-export const SOCKET_PATH = "/v1/socket"
+export const SOCKET_PATH = "/socket"
 
 export interface MatchedRoute {
   name: RouteName
@@ -78,6 +78,19 @@ export function matchRoute(method: string, pathname: string): MatchedRoute | nul
     if (ok) return { name: route.name, requestId }
   }
   return null
+}
+
+/** Whether `pathname` matches any route regardless of HTTP method (for CORS OPTIONS preflight). */
+export function isKnownRoutePath(pathname: string): boolean {
+  if (pathname === SOCKET_PATH) return true
+  const got = pathname.split("/")
+  return ROUTES.some((route) => {
+    const want = route.path.split("/")
+    if (want.length !== got.length) return false
+    return want.every((segment, index) =>
+      segment === ":id" ? isRequestId(got[index]!) : segment === got[index]
+    )
+  })
 }
 
 /** Routes that need only the bearer token; every other authenticated route also needs a device proof. */

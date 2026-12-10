@@ -1,8 +1,8 @@
 /**
  * The sync Worker's entry point (ADR-0215 phase 2, protocol §5.6).
  *
- *   GET /v1/health          unauthenticated
- *   every other /v1/ route  bearer access token → the person's space → `SyncSpace`
+ *   GET /health          unauthenticated
+ *   every other / route  bearer access token → the person's space → `SyncSpace`
  *
  * The Worker authenticates the person and names the space; the space checks
  * device proofs and every protocol rule. Responses carry `cognia-server-time`.
@@ -11,7 +11,6 @@
 import {
   DEVICE_PROOF_HEADER,
   MAX_PUSH_BYTES,
-  PROTOCOL_VERSION,
   spaceIdFor,
 } from "@cognia/sync-protocol"
 
@@ -21,7 +20,7 @@ import { preflightResponse, withCors } from "./cors"
 import type { Env } from "./env"
 import { SyncHttpError, errorReply, reply, toResponse, type SpaceReply } from "./http"
 import { createJwksCache, jwksFetcher, type JwksCache } from "./jwks"
-import { SOCKET_PATH, matchRoute, type RouteName } from "./routes"
+import { SOCKET_PATH, isKnownRoutePath, matchRoute, type RouteName } from "./routes"
 
 export { SyncSpace } from "./space"
 export { SyncAdmin } from "./admin"
@@ -76,7 +75,7 @@ async function route(
   const url = new URL(request.url)
   const matched = matchRoute(request.method, url.pathname)
   if (!matched) throw new SyncHttpError(404, "not_found")
-  if (matched.name === "health") return reply({ ok: true, protocolVersion: PROTOCOL_VERSION })
+  if (matched.name === "health") return reply({ ok: true })
 
   const token = bearerToken(request)
   if (!token) throw new SyncHttpError(401, "unauthorized", "a bearer access token is required")
@@ -128,7 +127,7 @@ export async function handleRequest(
     return env.SYNC_SPACE.get(env.SYNC_SPACE.idFromName(spaceId)).fetch(request)
   }
   if (request.method === "OPTIONS") {
-    return pathname.startsWith("/v1/")
+    return isKnownRoutePath(pathname)
       ? preflightResponse(request, config.webOrigins)
       : toResponse(errorReply(new SyncHttpError(404, "not_found")), now)
   }

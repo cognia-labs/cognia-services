@@ -45,26 +45,25 @@ function stubFor(spaceId: string): DurableObjectStub<SyncSpace> {
 describe("the space", () => {
   it("starts empty", async () => {
     const person = new Person()
-    expect(await person.json("GET", "/v1/space")).toEqual({
+    expect(await person.json("GET", "/space")).toEqual({
       status: 200,
-      body: { state: "empty", protocolVersion: 1 },
+      body: { state: "empty" },
     })
-    expect((await person.json("GET", "/v1/envelopes/recovery")).body.error).toBe("space_empty")
+    expect((await person.json("GET", "/envelopes/recovery")).body.error).toBe("space_empty")
   })
 
   it("accepts genesis once, and answers with the head", async () => {
     const { person, chain } = await spaceWithGenesis()
-    expect(await person.json("GET", "/v1/space")).toEqual({
+    expect(await person.json("GET", "/space")).toEqual({
       status: 200,
       body: {
         state: "ready",
         genesisHash: chain.state.genesisHash,
         head: chain.state.head,
         epoch: 1,
-        protocolVersion: 1,
       },
     })
-    const again = await person.json("POST", "/v1/space/genesis", {
+    const again = await person.json("POST", "/space/genesis", {
       body: { entry: chain.entries[0], envelopes: fakeEnvelopes(chain.state) },
     })
     expect(again).toMatchObject({ status: 409, body: { error: "space_exists" } })
@@ -80,7 +79,7 @@ describe("the space", () => {
     )
     const results = await Promise.all(
       chains.map((chain) =>
-        person.json("POST", "/v1/space/genesis", {
+        person.json("POST", "/space/genesis", {
           body: { entry: chain.entries[0], envelopes: fakeEnvelopes(chain.state) },
         })
       )
@@ -95,7 +94,7 @@ describe("the space", () => {
       await makeDevice(),
       await makeRecovery()
     )
-    const missing = await person.json("POST", "/v1/space/genesis", {
+    const missing = await person.json("POST", "/space/genesis", {
       body: { entry: chain.entries[0], envelopes: fakeEnvelopes(chain.state).slice(0, 1) },
     })
     expect(missing).toMatchObject({ status: 400, body: { error: "envelopes_incomplete" } })
@@ -104,40 +103,40 @@ describe("the space", () => {
       await makeDevice(),
       await makeRecovery()
     )
-    const foreign = await person.json("POST", "/v1/space/genesis", {
+    const foreign = await person.json("POST", "/space/genesis", {
       body: { entry: other.entries[0], envelopes: fakeEnvelopes(other.state) },
     })
     expect(foreign).toMatchObject({ status: 400, body: { error: "invalid_entry" } })
-    expect((await person.json("GET", "/v1/space")).body.state).toBe("empty")
+    expect((await person.json("GET", "/space")).body.state).toBe("empty")
   })
 
   it("serves the registry in pages a client can fold", async () => {
     const space = await spaceWithGenesis()
     await space.chain.rotateEpoch(space.first)
-    const rotate = await space.person.json("POST", "/v1/registry", {
+    const rotate = await space.person.json("POST", "/registry", {
       body: { entries: [space.chain.entries[1]], envelopes: fakeEnvelopes(space.chain.state) },
       device: space.first,
     })
     expect(rotate.status).toBe(200)
-    const all = await space.person.json("GET", "/v1/registry")
+    const all = await space.person.json("GET", "/registry")
     expect(all.body.entries).toHaveLength(2)
     expect(all.body.more).toBe(false)
     const folded = await foldRegistry(all.body.entries, { spaceId: space.chain.spaceId })
     expect(folded!.state).toEqual(space.chain.state)
-    const tail = await space.person.json("GET", "/v1/registry?after=0")
+    const tail = await space.person.json("GET", "/registry?after=0")
     expect(tail.body.entries).toHaveLength(1)
-    expect((await space.person.json("GET", "/v1/registry?after=x")).status).toBe(400)
-    expect((await space.person.json("GET", "/v1/registry?after=-2")).status).toBe(400)
+    expect((await space.person.json("GET", "/registry?after=x")).status).toBe(400)
+    expect((await space.person.json("GET", "/registry?after=-2")).status).toBe(400)
   })
 
   it("hands the recovery envelope to the person and the device envelope to the device", async () => {
     const space = await spaceWithGenesis()
-    expect((await space.person.json("GET", "/v1/envelopes/recovery")).body.envelope.recipient).toBe(
+    expect((await space.person.json("GET", "/envelopes/recovery")).body.envelope.recipient).toBe(
       "recovery"
     )
-    const self = await space.person.json("GET", "/v1/envelopes/self", { device: space.first })
+    const self = await space.person.json("GET", "/envelopes/self", { device: space.first })
     expect(self.body.envelope.recipient).toBe(space.first.deviceId)
-    expect((await space.person.json("GET", "/v1/envelopes/self")).body.error).toBe("bad_proof")
+    expect((await space.person.json("GET", "/envelopes/self")).body.error).toBe("bad_proof")
   })
 })
 
@@ -146,7 +145,7 @@ describe("approval by an existing device", () => {
     const space = await spaceWithGenesis()
     const pending = await requestToJoin(space, "Chrome", "web")
 
-    const list = await space.person.json("GET", "/v1/enroll/requests", { device: space.first })
+    const list = await space.person.json("GET", "/enroll/requests", { device: space.first })
     expect(list.body.requests).toHaveLength(1)
     expect(list.body.requests[0]).toMatchObject({
       requestId: pending.requestId,
@@ -159,7 +158,7 @@ describe("approval by an existing device", () => {
     })
 
     const nonceA = await upToReveal(space, pending)
-    const seen = await space.person.json("GET", `/v1/enroll/requests/${pending.requestId}`, {
+    const seen = await space.person.json("GET", `/enroll/requests/${pending.requestId}`, {
       device: pending.device,
     })
     expect(seen.body).toMatchObject({
@@ -169,7 +168,7 @@ describe("approval by an existing device", () => {
     })
 
     // The approver gets the revealed nonce and can check it against the commitment itself.
-    const approverView = await space.person.json("GET", "/v1/enroll/requests", {
+    const approverView = await space.person.json("GET", "/enroll/requests", {
       device: space.first,
     })
     const nonceR = approverView.body.requests[0].nonceR as string
@@ -178,11 +177,11 @@ describe("approval by an existing device", () => {
     const appended = await approve(space, pending)
     expect(appended).toEqual({ status: 200, body: { head: space.chain.state.head, epoch: 1 } })
 
-    const done = await space.person.json("GET", `/v1/enroll/requests/${pending.requestId}`, {
+    const done = await space.person.json("GET", `/enroll/requests/${pending.requestId}`, {
       device: pending.device,
     })
     expect(done.body).toMatchObject({ state: "approved", entrySeq: 1 })
-    const envelope = await space.person.json("GET", "/v1/envelopes/self", {
+    const envelope = await space.person.json("GET", "/envelopes/self", {
       device: pending.device,
     })
     expect(envelope.body.envelope.recipient).toBe(pending.device.deviceId)
@@ -195,7 +194,7 @@ describe("approval by an existing device", () => {
     await approve(space, second)
     const pending = await requestToJoin(space, "Third")
     await upToReveal(space, pending)
-    const view = await space.person.json("GET", "/v1/enroll/requests", { device: second.device })
+    const view = await space.person.json("GET", "/enroll/requests", { device: second.device })
     const row = view.body.requests.find(
       (r: { requestId: string }) => r.requestId === pending.requestId
     )
@@ -206,16 +205,16 @@ describe("approval by an existing device", () => {
   it("refuses a reveal that does not match the commitment, and keeps the request", async () => {
     const space = await spaceWithGenesis()
     const pending = await requestToJoin(space)
-    await space.person.json("POST", `/v1/enroll/requests/${pending.requestId}/nonce`, {
+    await space.person.json("POST", `/enroll/requests/${pending.requestId}/nonce`, {
       body: { nonceA: toBase64Url(randomBytes(32)) },
       device: space.first,
     })
-    const bad = await space.person.json("POST", `/v1/enroll/requests/${pending.requestId}/reveal`, {
+    const bad = await space.person.json("POST", `/enroll/requests/${pending.requestId}/reveal`, {
       body: { nonceR: toBase64Url(randomBytes(32)) },
       device: pending.device,
     })
     expect(bad).toMatchObject({ status: 400, body: { error: "bad_request" } })
-    const state = await space.person.json("GET", `/v1/enroll/requests/${pending.requestId}`, {
+    const state = await space.person.json("GET", `/enroll/requests/${pending.requestId}`, {
       device: pending.device,
     })
     expect(state.body.state).toBe("nonce_set")
@@ -226,7 +225,7 @@ describe("approval by an existing device", () => {
     const pending = await requestToJoin(space)
     const early = await space.person.json(
       "POST",
-      `/v1/enroll/requests/${pending.requestId}/reveal`,
+      `/enroll/requests/${pending.requestId}/reveal`,
       {
         body: { nonceR: toBase64Url(pending.nonceR) },
         device: pending.device,
@@ -236,7 +235,7 @@ describe("approval by an existing device", () => {
     await upToReveal(space, pending)
     const again = await space.person.json(
       "POST",
-      `/v1/enroll/requests/${pending.requestId}/nonce`,
+      `/enroll/requests/${pending.requestId}/nonce`,
       {
         body: { nonceA: toBase64Url(randomBytes(32)) },
         device: space.first,
@@ -257,7 +256,7 @@ describe("approval by an existing device", () => {
     const envelopes = [
       fakeEnvelope(1, { recipient: pending.device.deviceId, encPub: pending.device.encPub }),
     ]
-    const first = await space.person.json("POST", "/v1/registry", {
+    const first = await space.person.json("POST", "/registry", {
       body: { entries: [wrongTranscript], envelopes },
       device: space.first,
     })
@@ -268,7 +267,7 @@ describe("approval by an existing device", () => {
       requestId: pending.requestId,
       transcriptHash: await transcriptHash(transcriptFor(space, pending, space.first.deviceId)),
     })
-    const second = await space.person.json("POST", "/v1/registry", {
+    const second = await space.person.json("POST", "/registry", {
       body: {
         entries: [swapped],
         envelopes: [fakeEnvelope(1, { recipient: impostor.deviceId, encPub: impostor.encPub })],
@@ -276,7 +275,7 @@ describe("approval by an existing device", () => {
       device: space.first,
     })
     expect(second).toMatchObject({ status: 400, body: { error: "invalid_entry" } })
-    expect((await space.person.json("GET", "/v1/space")).body.head.seq).toBe(0)
+    expect((await space.person.json("GET", "/space")).body.head.seq).toBe(0)
   })
 
   it("refuses an approval of a request that was not revealed", async () => {
@@ -302,7 +301,7 @@ describe("approval by an existing device", () => {
     const envelopes = [
       fakeEnvelope(1, { recipient: pending.device.deviceId, encPub: pending.device.encPub }),
     ]
-    const other = await space.person.json("POST", "/v1/registry", {
+    const other = await space.person.json("POST", "/registry", {
       body: { entries: [bySecond], envelopes },
       device: second.device,
     })
@@ -312,7 +311,7 @@ describe("approval by an existing device", () => {
       requestId: pending.requestId,
       transcriptHash: transcript,
     })
-    const noEnvelope = await space.person.json("POST", "/v1/registry", {
+    const noEnvelope = await space.person.json("POST", "/registry", {
       body: { entries: [byFirst], envelopes: [] },
       device: space.first,
     })
@@ -324,7 +323,7 @@ describe("approval by an existing device", () => {
     const denied = await requestToJoin(space)
     expect(
       (
-        await space.person.json("POST", `/v1/enroll/requests/${denied.requestId}/deny`, {
+        await space.person.json("POST", `/enroll/requests/${denied.requestId}/deny`, {
           body: { reason: "denied" },
           device: space.first,
         })
@@ -334,7 +333,7 @@ describe("approval by an existing device", () => {
     const mismatch = await requestToJoin(space)
     expect(
       (
-        await space.person.json("POST", `/v1/enroll/requests/${mismatch.requestId}/deny`, {
+        await space.person.json("POST", `/enroll/requests/${mismatch.requestId}/deny`, {
           body: { reason: "mismatch" },
           device: space.first,
         })
@@ -343,7 +342,7 @@ describe("approval by an existing device", () => {
     await upToReveal(space, mismatch)
     expect(
       (
-        await space.person.json("POST", `/v1/enroll/requests/${mismatch.requestId}/deny`, {
+        await space.person.json("POST", `/enroll/requests/${mismatch.requestId}/deny`, {
           body: { reason: "mismatch" },
           device: space.first,
         })
@@ -353,7 +352,7 @@ describe("approval by an existing device", () => {
     const cancelled = await requestToJoin(space)
     expect(
       (
-        await space.person.json("DELETE", `/v1/enroll/requests/${cancelled.requestId}`, {
+        await space.person.json("DELETE", `/enroll/requests/${cancelled.requestId}`, {
           device: cancelled.device,
         })
       ).body
@@ -362,18 +361,18 @@ describe("approval by an existing device", () => {
     })
     expect(
       (
-        await space.person.json("DELETE", `/v1/enroll/requests/${cancelled.requestId}`, {
+        await space.person.json("DELETE", `/enroll/requests/${cancelled.requestId}`, {
           device: cancelled.device,
         })
       ).body.error
     ).toBe("request_state")
-    const finished = await space.person.json("GET", "/v1/enroll/requests", { device: space.first })
+    const finished = await space.person.json("GET", "/enroll/requests", { device: space.first })
     expect(finished.body.requests.map((r: { state: string }) => r.state).sort()).toEqual([
       "cancelled",
       "denied",
       "mismatch",
     ])
-    expect((await space.person.json("GET", "/v1/space")).body.head.seq).toBe(0)
+    expect((await space.person.json("GET", "/space")).body.head.seq).toBe(0)
   })
 
   it("lets only the request's own device poll or cancel it", async () => {
@@ -382,20 +381,20 @@ describe("approval by an existing device", () => {
     const stranger = await makeDevice()
     expect(
       (
-        await space.person.json("GET", `/v1/enroll/requests/${pending.requestId}`, {
+        await space.person.json("GET", `/enroll/requests/${pending.requestId}`, {
           device: stranger,
         })
       ).body.error
     ).toBe("device_unknown")
     expect(
       (
-        await space.person.json("GET", `/v1/enroll/requests/req_${"0".repeat(26)}`, {
+        await space.person.json("GET", `/enroll/requests/req_${"0".repeat(26)}`, {
           device: stranger,
         })
       ).body.error
     ).toBe("request_unknown")
     expect(
-      (await space.person.json("GET", "/v1/enroll/requests", { device: pending.device })).body.error
+      (await space.person.json("GET", "/enroll/requests", { device: pending.device })).body.error
     ).toBe("device_unknown")
   })
 
@@ -404,7 +403,7 @@ describe("approval by an existing device", () => {
     const device = await makeDevice()
     const body = await enrollBody(device, space.chain.state, toBase64Url(new Uint8Array(32)))
     const post = (value: unknown) =>
-      space.person.json("POST", "/v1/enroll/requests", { body: value })
+      space.person.json("POST", "/enroll/requests", { body: value })
     expect((await post({ ...body, pop: toBase64Url(new Uint8Array(64)) })).body.error).toBe(
       "bad_proof"
     )
@@ -445,13 +444,13 @@ describe("approval by an existing device", () => {
     for (let i = 0; i < 3; i++) requests.push(await requestToJoin(space))
     await expect(requestToJoin(space)).rejects.toThrow(/too_many_requests/)
     for (const pending of requests) {
-      await space.person.json("DELETE", `/v1/enroll/requests/${pending.requestId}`, {
+      await space.person.json("DELETE", `/enroll/requests/${pending.requestId}`, {
         device: pending.device,
       })
     }
     for (let i = 0; i < 7; i++) {
       const pending = await requestToJoin(space)
-      await space.person.json("DELETE", `/v1/enroll/requests/${pending.requestId}`, {
+      await space.person.json("DELETE", `/enroll/requests/${pending.requestId}`, {
         device: pending.device,
       })
     }
@@ -471,13 +470,13 @@ describe("approval by an existing device", () => {
       await state.storage.setAlarm(Date.now() + 60_000)
     })
     expect(await runDurableObjectAlarm(stub)).toBe(true)
-    const expired = await space.person.json("GET", `/v1/enroll/requests/${pending.requestId}`, {
+    const expired = await space.person.json("GET", `/enroll/requests/${pending.requestId}`, {
       device: pending.device,
     })
     expect(expired.body.state).toBe("expired")
     const nonce = await space.person.json(
       "POST",
-      `/v1/enroll/requests/${pending.requestId}/nonce`,
+      `/enroll/requests/${pending.requestId}/nonce`,
       {
         body: { nonceA: toBase64Url(randomBytes(32)) },
         device: space.first,
@@ -492,7 +491,7 @@ describe("approval by an existing device", () => {
     expect(await runDurableObjectAlarm(stub)).toBe(true)
     expect(
       (
-        await space.person.json("GET", `/v1/enroll/requests/${pending.requestId}`, {
+        await space.person.json("GET", `/enroll/requests/${pending.requestId}`, {
           device: pending.device,
         })
       ).body.error
@@ -505,13 +504,13 @@ describe("recovery", () => {
     const space = await spaceWithGenesis()
     const phone = await makeDevice("Phone", "mobile")
     const [add, rotate] = await space.chain.addByRecovery(space.recovery, phone)
-    const response = await space.person.json("POST", "/v1/registry", {
+    const response = await space.person.json("POST", "/registry", {
       body: { entries: [add, rotate], envelopes: fakeEnvelopes(space.chain.state) },
       device: phone,
     })
     expect(response).toEqual({ status: 200, body: { head: space.chain.state.head, epoch: 2 } })
     expect(
-      (await space.person.json("GET", "/v1/envelopes/self", { device: phone })).body.envelope.epoch
+      (await space.person.json("GET", "/envelopes/self", { device: phone })).body.envelope.epoch
     ).toBe(2)
   })
 
@@ -519,12 +518,12 @@ describe("recovery", () => {
     const space = await spaceWithGenesis()
     const phone = await makeDevice("Phone", "mobile")
     const [add] = await space.chain.fork().addByRecovery(space.recovery, phone)
-    const response = await space.person.json("POST", "/v1/registry", {
+    const response = await space.person.json("POST", "/registry", {
       body: { entries: [add], envelopes: [] },
       device: phone,
     })
     expect(response).toMatchObject({ status: 400, body: { error: "invalid_entry" } })
-    expect((await space.person.json("GET", "/v1/space")).body.head.seq).toBe(0)
+    expect((await space.person.json("GET", "/space")).body.head.seq).toBe(0)
   })
 
   it("refuses a batch whose proof comes from a device that did not sign", async () => {
@@ -532,7 +531,7 @@ describe("recovery", () => {
     const phone = await makeDevice("Phone", "mobile")
     const fork = space.chain.fork()
     const [add, rotate] = await fork.addByRecovery(space.recovery, phone)
-    const response = await space.person.json("POST", "/v1/registry", {
+    const response = await space.person.json("POST", "/registry", {
       body: { entries: [add, rotate], envelopes: fakeEnvelopes(fork.state) },
       device: space.first,
     })
@@ -545,12 +544,12 @@ describe("revocation", () => {
     const { space, second } = await twoDevices()
     const fork = space.chain.fork()
     const revoke = await fork.revoke(space.first, second.device.deviceId)
-    const partial = await space.person.json("POST", "/v1/registry", {
+    const partial = await space.person.json("POST", "/registry", {
       body: { entries: [revoke], envelopes: fakeEnvelopes(fork.state).slice(1) },
       device: space.first,
     })
     expect(partial).toMatchObject({ status: 400, body: { error: "envelopes_incomplete" } })
-    const withRevoked = await space.person.json("POST", "/v1/registry", {
+    const withRevoked = await space.person.json("POST", "/registry", {
       body: {
         entries: [revoke],
         envelopes: [
@@ -564,26 +563,26 @@ describe("revocation", () => {
       device: space.first,
     })
     expect(withRevoked.body.error).toBe("envelopes_incomplete")
-    expect((await space.person.json("GET", "/v1/space")).body.epoch).toBe(1)
+    expect((await space.person.json("GET", "/space")).body.epoch).toBe(1)
   })
 
   it("revokes, drops the device's envelope and refuses the device from then on", async () => {
     const { space, second } = await twoDevices()
     const revoke = await space.chain.revoke(space.first, second.device.deviceId)
-    const response = await space.person.json("POST", "/v1/registry", {
+    const response = await space.person.json("POST", "/registry", {
       body: { entries: [revoke], envelopes: fakeEnvelopes(space.chain.state) },
       device: space.first,
     })
     expect(response).toMatchObject({ status: 200, body: { epoch: 2 } })
 
-    const refused = await space.person.json("GET", "/v1/envelopes/self", { device: second.device })
+    const refused = await space.person.json("GET", "/envelopes/self", { device: second.device })
     expect(refused).toMatchObject({ status: 403, body: { error: "device_revoked" } })
     expect(
-      (await space.person.json("GET", "/v1/enroll/requests", { device: second.device })).status
+      (await space.person.json("GET", "/enroll/requests", { device: second.device })).status
     ).toBe(403)
 
     // It can still read the signed device list and find its own revocation.
-    const registry = await space.person.json("GET", "/v1/registry")
+    const registry = await space.person.json("GET", "/registry")
     const folded = await foldRegistry(registry.body.entries, { spaceId: space.chain.spaceId })
     expect(folded!.state.devices[second.device.deviceId]!.status).toBe("revoked")
 
@@ -600,7 +599,7 @@ describe("revocation", () => {
   it("refuses a revoked device's forged proof attempt as unknown when its key does not sign", async () => {
     const { space, second } = await twoDevices()
     const forged = { deviceId: second.device.deviceId, sign: (await makeDevice()).sign }
-    const response = await space.person.json("GET", "/v1/envelopes/self", { device: forged })
+    const response = await space.person.json("GET", "/envelopes/self", { device: forged })
     expect(response).toMatchObject({ status: 401, body: { error: "bad_proof" } })
   })
 })
@@ -610,12 +609,12 @@ describe("appends", () => {
     const space = await spaceWithGenesis()
     const stale = space.chain.fork()
     await space.chain.rotateEpoch(space.first)
-    await space.person.json("POST", "/v1/registry", {
+    await space.person.json("POST", "/registry", {
       body: { entries: [space.chain.entries[1]], envelopes: fakeEnvelopes(space.chain.state) },
       device: space.first,
     })
     const late = await stale.rotateEpoch(space.first)
-    const response = await space.person.json("POST", "/v1/registry", {
+    const response = await space.person.json("POST", "/registry", {
       body: { entries: [late], envelopes: fakeEnvelopes(stale.state) },
       device: space.first,
     })
@@ -627,7 +626,7 @@ describe("appends", () => {
     const fork = space.chain.fork()
     const a = await fork.rotateEpoch(space.first)
     const b = await fork.rotateEpoch(space.first)
-    const response = await space.person.json("POST", "/v1/registry", {
+    const response = await space.person.json("POST", "/registry", {
       body: { entries: [a, b], envelopes: fakeEnvelopes(fork.state) },
       device: space.first,
     })
@@ -636,12 +635,12 @@ describe("appends", () => {
 
   it("refuses a proof from too far in the past or future", async () => {
     const space = await spaceWithGenesis()
-    const late = await space.person.json("GET", "/v1/envelopes/self", {
+    const late = await space.person.json("GET", "/envelopes/self", {
       device: space.first,
       iat: Date.now() - 10 * 60 * 1000,
     })
     expect(late).toMatchObject({ status: 401, body: { error: "clock_skew" } })
-    const early = await space.person.json("GET", "/v1/envelopes/self", {
+    const early = await space.person.json("GET", "/envelopes/self", {
       device: space.first,
       iat: Date.now() + 10 * 60 * 1000,
     })
@@ -656,7 +655,7 @@ describe("appends", () => {
     )
     const body = JSON.stringify({ entries: [signed], envelopes: [] })
     // A valid proof reaches validation (and fails on the missing envelopes)…
-    const genuine = await space.person.json("POST", "/v1/registry", { body, device: space.first })
+    const genuine = await space.person.json("POST", "/registry", { body, device: space.first })
     expect(genuine.body.error).toBe("envelopes_incomplete")
     // …a proof signed for a GET of another path does not.
     const headers = new Headers({ authorization: `Bearer ${await space.person.token()}` })
@@ -668,7 +667,7 @@ describe("appends", () => {
           spaceId: space.chain.spaceId,
           deviceId: space.first.deviceId,
           method: "GET",
-          path: "/v1/envelopes/self",
+          path: "/envelopes/self",
           bodySha256: await bodyDigest(utf8("")),
           iat: Date.now(),
         },
@@ -676,7 +675,7 @@ describe("appends", () => {
       )
     )
     const replayed = await handleRequest(
-      new Request("https://sync.test/v1/registry", { method: "POST", headers, body }),
+      new Request("https://sync.test/registry", { method: "POST", headers, body }),
       testEnv
     )
     expect(replayed.status).toBe(401)
@@ -688,9 +687,9 @@ describe("spaces are separate", () => {
   it("never shows one person's space to another", async () => {
     const space = await spaceWithGenesis()
     const other = new Person()
-    expect((await other.json("GET", "/v1/space")).body.state).toBe("empty")
+    expect((await other.json("GET", "/space")).body.state).toBe("empty")
     expect(
-      (await other.json("GET", "/v1/envelopes/self", { device: space.first })).body.error
+      (await other.json("GET", "/envelopes/self", { device: space.first })).body.error
     ).toBe("space_empty")
   })
 })

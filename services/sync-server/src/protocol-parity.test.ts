@@ -1,5 +1,5 @@
 /**
- * The frozen protocol vectors (packages/sync-protocol/fixtures/v1.json) run
+ * The frozen protocol vectors (packages/sync-protocol/fixtures/protocol.json) run
  * inside workerd: the Worker folds and verifies exactly what Node does.
  */
 import { describe, expect, it } from "vitest"
@@ -21,22 +21,22 @@ import {
   type RowClocks,
 } from "@cognia/sync-protocol"
 
-import V1 from "../../../packages/sync-protocol/fixtures/v1.json"
-import OPS from "../../../packages/sync-protocol/fixtures/v1-ops.json"
+import VECTORS from "../../../packages/sync-protocol/fixtures/protocol.json"
+import OPS from "../../../packages/sync-protocol/fixtures/ops.json"
 
 const bytes = (hex: string) => new Uint8Array(hex.match(/../g)!.map((pair) => parseInt(pair, 16)))
 
-describe("protocol v1 in workerd", () => {
+describe("sync protocol in workerd", () => {
   it("folds the frozen chain", async () => {
-    const folded = await foldRegistry(V1.registry.entries, { spaceId: V1.registry.spaceId })
-    expect(folded!.entries.map((entry) => entry.hash)).toEqual(V1.registry.expected.hashes)
-    expect(folded!.state.head).toEqual(V1.registry.expected.head)
+    const folded = await foldRegistry(VECTORS.registry.entries, { spaceId: VECTORS.registry.spaceId })
+    expect(folded!.entries.map((entry) => entry.hash)).toEqual(VECTORS.registry.expected.hashes)
+    expect(folded!.state.head).toEqual(VECTORS.registry.expected.head)
   })
 
   it("refuses the frozen invalid chains", async () => {
-    for (const item of V1.registry.invalid) {
+    for (const item of VECTORS.registry.invalid) {
       const error = await foldRegistry(item.elements, {
-        spaceId: V1.registry.spaceId,
+        spaceId: VECTORS.registry.spaceId,
         pin: (item as { pin?: { genesisHash: string; seq: number; hash: string; epoch: number } })
           .pin,
       }).then(
@@ -50,16 +50,16 @@ describe("protocol v1 in workerd", () => {
 
   it("computes the frozen approval code and verifies the frozen device proof", async () => {
     expect(
-      await sasCode(bytes(V1.sas.nonceR), bytes(V1.sas.nonceA), V1.sas.transcript as never)
-    ).toBe(V1.sas.code)
-    const { signPub, bodySha256, request, header } = V1.deviceProof
+      await sasCode(bytes(VECTORS.sas.nonceR), bytes(VECTORS.sas.nonceA), VECTORS.sas.transcript as never)
+    ).toBe(VECTORS.sas.code)
+    const { signPub, bodySha256, request, header } = VECTORS.deviceProof
     await expect(
       verifyDeviceProof(parseDeviceProof(header), signPub, { ...request, bodySha256 })
     ).resolves.toBeTruthy()
   })
 })
 
-describe("protocol v1 op log in workerd", () => {
+describe("sync protocol op log in workerd", () => {
   it("verifies, opens and merges the frozen ops", async () => {
     const { spaceId, epochKey, signPub, payload } = OPS.sealed
     const op = parseOp(OPS.sealed.op)

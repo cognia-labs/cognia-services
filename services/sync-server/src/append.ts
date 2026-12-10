@@ -1,5 +1,5 @@
 /**
- * Validating `POST /v1/registry` (protocol §5.5, §5.6): one entry, or the
+ * Validating `POST /registry` (protocol §5.5, §5.6): one entry, or the
  * recovery batch (a recovery add followed by the new device's rotation),
  * plus the envelopes the change requires.
  *

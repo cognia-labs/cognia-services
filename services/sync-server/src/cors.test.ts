@@ -7,7 +7,7 @@ const ORIGINS = ["https://app.test"]
 describe("CORS", () => {
   it("answers a preflight for an allowed origin with the proof header allowed", () => {
     const response = preflightResponse(
-      new Request("https://sync.test/v1/space", {
+      new Request("https://sync.test/space", {
         method: "OPTIONS",
         headers: { origin: "https://app.test" },
       }),
@@ -20,7 +20,7 @@ describe("CORS", () => {
   })
 
   it("gives a foreign origin nothing", () => {
-    const request = new Request("https://sync.test/v1/space", {
+    const request = new Request("https://sync.test/space", {
       headers: { origin: "https://evil.test" },
     })
     expect(
@@ -32,7 +32,7 @@ describe("CORS", () => {
   })
 
   it("exposes the server time to the web app", () => {
-    const request = new Request("https://sync.test/v1/space", {
+    const request = new Request("https://sync.test/space", {
       headers: { origin: "https://app.test" },
     })
     const response = withCors(new Response("x", { status: 418 }), request, ORIGINS)

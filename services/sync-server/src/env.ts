@@ -15,4 +15,6 @@ export interface Env {
   SYNC_AUDIENCE: string
   /** Comma-separated exact origins of the official web app (CORS). */
   WEB_ORIGINS: string
+  /** Optional server-side ceiling on `?wait=` long-poll seconds (defaults to protocol max 25 s). */
+  MAX_PULL_WAIT_S?: string
 }

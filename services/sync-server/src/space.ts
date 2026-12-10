@@ -16,7 +16,6 @@ import {
   toBase64Url,
   MAX_PENDING_REQUESTS,
   MAX_REQUESTS_PER_HOUR,
-  PROTOCOL_VERSION,
   REQUEST_TTL_MS,
   RegistryError,
   bodyDigest,
@@ -171,7 +170,10 @@ export class SyncSpace extends DurableObject<Env> {
 
   /** Wakes every waiting pull and tells every socket what changed. */
   private announce(
-    message: { type: "ops"; lastSeq: number } | { type: "registry"; head: unknown }
+    message:
+      | { type: "ops"; lastSeq: number }
+      | { type: "registry"; head: unknown }
+      | { type: "enroll" }
   ) {
     for (const wake of this.waiters) wake()
     this.waiters.clear()
@@ -215,8 +217,9 @@ export class SyncSpace extends DurableObject<Env> {
       if ((await this.ctx.storage.get<number>(SyncSpace.PURGED_KEY)) !== undefined) return
       this.ensureSchema()
       const now = Date.now()
-      this.store.expireDue(now)
+      const expired = this.store.expireDue(now)
       this.store.deleteFinishedBefore(now - FINISHED_REQUEST_RETENTION_MS)
+      if (expired > 0) this.announce({ type: "enroll" })
       await this.scheduleAlarm()
     })
   }
@@ -343,19 +346,18 @@ export class SyncSpace extends DurableObject<Env> {
       case "socket.ticket":
         return this.ticket(call)
       case "health":
-        return reply({ ok: true, protocolVersion: PROTOCOL_VERSION })
+        return reply({ ok: true })
     }
   }
 
   private async space(call: SpaceCall): Promise<SpaceReply> {
     const state = await this.state(call.spaceId)
-    if (!state) return reply({ state: "empty", protocolVersion: PROTOCOL_VERSION })
+    if (!state) return reply({ state: "empty" })
     return reply({
       state: "ready",
       genesisHash: state.genesisHash,
       head: state.head,
       epoch: state.epoch,
-      protocolVersion: PROTOCOL_VERSION,
     })
   }
 
@@ -555,6 +557,7 @@ export class SyncSpace extends DurableObject<Env> {
     }
     this.store.insertRequest(row)
     await this.scheduleAlarm()
+    this.announce({ type: "enroll" })
     return reply({ requestId: row.request_id, expiresAt: row.expires_at }, 201)
   }
 
@@ -574,6 +577,7 @@ export class SyncSpace extends DurableObject<Env> {
       approver_device_id: deviceId,
       nonce_a: nonceA,
     })
+    this.announce({ type: "enroll" })
     return reply({ state: "nonce_set" })
   }
 
@@ -590,6 +594,7 @@ export class SyncSpace extends DurableObject<Env> {
       )
     }
     this.store.updateRequest(row.request_id, { state: "revealed", nonce_r: nonceR })
+    this.announce({ type: "enroll" })
     return reply({ state: "revealed" })
   }
 
@@ -599,6 +604,7 @@ export class SyncSpace extends DurableObject<Env> {
     requireState(row, ...OPEN_REQUEST_STATES)
     this.store.updateRequest(row.request_id, { state: "cancelled", finished_at: call.now })
     await this.scheduleAlarm()
+    this.announce({ type: "enroll" })
     return reply({ state: "cancelled" })
   }
 
@@ -616,6 +622,7 @@ export class SyncSpace extends DurableObject<Env> {
     }
     this.store.updateRequest(row.request_id, { state: reason, finished_at: call.now })
     await this.scheduleAlarm()
+    this.announce({ type: "enroll" })
     return reply({ state: reason })
   }
 
@@ -655,8 +662,8 @@ export class SyncSpace extends DurableObject<Env> {
     const first = await this.guarded(call, async () => {
       const state = await this.readyState(call.spaceId)
       deviceId = await this.activeDevice(call, state)
-      waitS = parsePullQuery(call.after, call.wait ?? null).waitS
-      return this.readOps(call, deviceId)
+      waitS = this.clampPullWaitS(parsePullQuery(call.after, call.wait ?? null).waitS)
+      return this.readOps(call, deviceId, true)
     })
     const body = first.body as { batches?: unknown[] }
     if (first.status !== 200 || waitS === 0 || (body.batches?.length ?? 0) > 0) return first
@@ -673,14 +680,18 @@ export class SyncSpace extends DurableObject<Env> {
       const state = await this.readyState(call.spaceId)
       if (state.devices[deviceId]?.status !== "active")
         throw new SyncHttpError(403, "device_revoked", "this device was removed from sync")
-      return this.readOps({ ...call, now: Date.now() }, deviceId)
+      return this.readOps({ ...call, now: Date.now() }, deviceId, false)
     })
   }
 
-  private readOps(call: SpaceCall, deviceId: string): SpaceReply {
+  private clampPullWaitS(requested: number): number {
+    return clampPullWaitS(requested, this.env.MAX_PULL_WAIT_S)
+  }
+
+  private readOps(call: SpaceCall, deviceId: string, recordAck = true): SpaceReply {
     const { after } = parsePullQuery(call.after, call.wait ?? null)
     const { batches, more } = this.store.opsAfter(after, PULL_MAX_BYTES, PULL_MAX_BATCHES)
-    this.store.recordAck(deviceId, after, call.now)
+    if (recordAck) this.store.recordAck(deviceId, after, call.now)
     return reply({
       batches,
       more,
@@ -697,7 +708,7 @@ export class SyncSpace extends DurableObject<Env> {
     return reply({ ticket, expiresAt }, 201)
   }
 
-  /** `GET /v1/socket?space=&ticket=` (protocol §6), forwarded by the Worker. */
+  /** `GET /socket?space=&ticket=` (protocol §6), forwarded by the Worker. */
   override async fetch(request: Request): Promise<Response> {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
       return Response.json(
@@ -745,4 +756,12 @@ export class SyncSpace extends DurableObject<Env> {
       // Already closed.
     }
   }
+}
+
+/** Clamp a client's requested `?wait=` seconds against the optional `MAX_PULL_WAIT_S` ceiling. */
+export function clampPullWaitS(requested: number, maxWaitRaw: string | undefined): number {
+  if (!maxWaitRaw) return requested
+  const parsed = Number(maxWaitRaw)
+  if (!Number.isFinite(parsed) || parsed < 0) return requested
+  return Math.min(requested, Math.floor(parsed))
 }

@@ -16,12 +16,12 @@ describe("matchRoute", () => {
   })
 
   it("refuses other methods, trailing slashes, unknown paths and non-request ids", () => {
-    expect(matchRoute("PUT", "/v1/space")).toBeNull()
-    expect(matchRoute("GET", "/v1/space/")).toBeNull()
-    expect(matchRoute("GET", "/v1/spaces")).toBeNull()
-    expect(matchRoute("GET", "/v1/enroll/requests/dev_123")).toBeNull()
-    expect(matchRoute("GET", `/v1/enroll/requests/${REQ}/x`)).toBeNull()
-    expect(matchRoute("get", "/v1/space")).toEqual({ name: "space", requestId: null })
+    expect(matchRoute("PUT", "/space")).toBeNull()
+    expect(matchRoute("GET", "/space/")).toBeNull()
+    expect(matchRoute("GET", "/spaces")).toBeNull()
+    expect(matchRoute("GET", "/enroll/requests/dev_123")).toBeNull()
+    expect(matchRoute("GET", `/enroll/requests/${REQ}/x`)).toBeNull()
+    expect(matchRoute("get", "/space")).toEqual({ name: "space", requestId: null })
   })
 
   it("asks a device proof on every route but the person-level ones", () => {

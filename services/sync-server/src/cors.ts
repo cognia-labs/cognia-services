@@ -1,5 +1,5 @@
 /**
- * CORS for the official web app: every `/v1/` route answers cross-origin for
+ * CORS for the official web app: every `/` route answers cross-origin for
  * the exact `WEB_ORIGINS`, never with credentials (bearer tokens and device
  * proofs, no cookies). The server-time header is exposed so a browser client
  * can correct its clock for device proofs.

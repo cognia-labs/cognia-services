@@ -116,6 +116,8 @@ export interface RegistryRow {
 type Row = Record<string, SqlStorageValue>
 
 export class SpaceStore {
+  static readonly ACK_SEEN_REFRESH_MS = 5 * 60 * 1000
+
   constructor(private readonly sql: SqlStorage) {}
 
   migrate(): void {
@@ -402,13 +404,27 @@ export class SpaceStore {
     return rows[0]?.total ?? 0
   }
 
-  recordAck(deviceId: string, ackSeq: number, at: number): void {
+  /**
+   * Persist a device's ack cursor. Skips the SQLite write when the ack cursor
+   * has not advanced and `seen_at` was refreshed within `ACK_SEEN_REFRESH_MS`
+   * (5 min), eliminating redundant row writes during idle or empty pulls.
+   */
+  recordAck(deviceId: string, ackSeq: number, at: number): boolean {
+    const existing = this.ack(deviceId)
+    if (
+      existing !== null &&
+      ackSeq <= existing.ackSeq &&
+      at - existing.seenAt < SpaceStore.ACK_SEEN_REFRESH_MS
+    ) {
+      return false
+    }
     this.sql.exec(
       "INSERT INTO acks (device_id, ack_seq, seen_at) VALUES (?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET ack_seq = MAX(acks.ack_seq, excluded.ack_seq), seen_at = excluded.seen_at",
       deviceId,
       ackSeq,
       at
     )
+    return true
   }
 
   ack(deviceId: string): { ackSeq: number; seenAt: number } | null {

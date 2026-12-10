@@ -186,7 +186,7 @@ export async function spaceWithGenesis(person = new Person()): Promise<Space> {
   const first = await makeDevice("First")
   const recovery = await makeRecovery()
   const chain = await ChainBuilder.genesis(await person.spaceId(), first, recovery)
-  const response = await person.json("POST", "/v1/space/genesis", {
+  const response = await person.json("POST", "/space/genesis", {
     body: { entry: chain.entries[0], envelopes: fakeEnvelopes(chain.state) },
   })
   if (response.status !== 201) throw new Error(`genesis failed: ${JSON.stringify(response.body)}`)
@@ -224,7 +224,7 @@ export async function requestToJoin(
   const device = await makeDevice(name, platform)
   const nonceR = randomBytes(32)
   const commit = await sasCommit(nonceR)
-  const response = await space.person.json("POST", "/v1/enroll/requests", {
+  const response = await space.person.json("POST", "/enroll/requests", {
     body: await enrollBody(device, space.chain.state, commit),
   })
   if (response.status !== 201) throw new Error(`request failed: ${JSON.stringify(response.body)}`)
@@ -252,7 +252,7 @@ export function transcriptFor(
 /** Runs the approval up to the reveal; returns the approver's nonce. */
 export async function upToReveal(space: Space, pending: PendingDevice): Promise<Uint8Array> {
   const nonceA = randomBytes(32)
-  const nonce = await space.person.json("POST", `/v1/enroll/requests/${pending.requestId}/nonce`, {
+  const nonce = await space.person.json("POST", `/enroll/requests/${pending.requestId}/nonce`, {
     body: { nonceA: toBase64Url(nonceA) },
     device: space.first,
   })
@@ -260,7 +260,7 @@ export async function upToReveal(space: Space, pending: PendingDevice): Promise<
     throw new Error(`nonce failed: ${JSON.stringify(nonce.body)}`)
   const reveal = await space.person.json(
     "POST",
-    `/v1/enroll/requests/${pending.requestId}/reveal`,
+    `/enroll/requests/${pending.requestId}/reveal`,
     {
       body: { nonceR: toBase64Url(pending.nonceR) },
       device: pending.device,
@@ -276,7 +276,7 @@ export async function approve(space: Space, pending: PendingDevice) {
     requestId: pending.requestId,
     transcriptHash: await transcriptHash(transcriptFor(space, pending, space.first.deviceId)),
   })
-  return space.person.json("POST", "/v1/registry", {
+  return space.person.json("POST", "/registry", {
     body: {
       entries: [signed],
       envelopes: [

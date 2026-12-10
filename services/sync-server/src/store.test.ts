@@ -70,4 +70,22 @@ describe("SpaceStore", () => {
       expect(store.envelopeRecipients()).toEqual(["dev_A"])
     })
   })
+
+  it("skips redundant ack writes when cursor did not advance within the refresh window", async () => {
+    await runInDurableObject(stub(), async (_instance, state) => {
+      const store = new SpaceStore(state.storage.sql)
+      store.migrate()
+      expect(store.recordAck("dev_1", 10, 1_000)).toBe(true)
+      expect(store.recordAck("dev_1", 10, 1_000 + 30_000)).toBe(false)
+      expect(store.recordAck("dev_1", 9, 1_000 + 60_000)).toBe(false)
+      expect(store.ack("dev_1")).toEqual({ ackSeq: 10, seenAt: 1_000 })
+      expect(store.recordAck("dev_1", 11, 1_000 + 60_000)).toBe(true)
+      expect(store.ack("dev_1")).toEqual({ ackSeq: 11, seenAt: 61_000 })
+      expect(store.recordAck("dev_1", 11, 61_000 + SpaceStore.ACK_SEEN_REFRESH_MS)).toBe(true)
+      expect(store.ack("dev_1")).toEqual({
+        ackSeq: 11,
+        seenAt: 61_000 + SpaceStore.ACK_SEEN_REFRESH_MS,
+      })
+    })
+  })
 })

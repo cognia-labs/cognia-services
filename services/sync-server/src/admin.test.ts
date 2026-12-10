@@ -12,21 +12,21 @@ describe("purgeSpaceOf", () => {
     const { spaceId } = await purgeSpaceOf(testEnv, space.person.userId)
     expect(spaceId).toBe(space.chain.spaceId)
 
-    expect(await space.person.json("GET", "/v1/space")).toEqual({
+    expect(await space.person.json("GET", "/space")).toEqual({
       status: 410,
       body: {
         error: "space_purged",
         message: "this account's sync space was deleted",
       },
     })
-    expect(await space.person.json("GET", "/v1/registry")).toMatchObject({
+    expect(await space.person.json("GET", "/registry")).toMatchObject({
       status: 410,
       body: { error: "space_purged" },
     })
 
     // A still-valid access token cannot re-create genesis on a purged space.
     const freshChain = await ChainBuilder.genesis(spaceId, await makeDevice(), await makeRecovery())
-    const regenesis = await space.person.json("POST", "/v1/space/genesis", {
+    const regenesis = await space.person.json("POST", "/space/genesis", {
       body: { entry: freshChain.entries[0], envelopes: fakeEnvelopes(freshChain.state) },
     })
     expect(regenesis).toMatchObject({
@@ -36,7 +36,7 @@ describe("purgeSpaceOf", () => {
 
     // WebSocket upgrade is refused with 410 as well.
     const wsResponse = await handleRequest(
-      new Request(`https://sync.test/v1/socket?space=${spaceId}&ticket=any`, {
+      new Request(`https://sync.test/socket?space=${spaceId}&ticket=any`, {
         headers: { upgrade: "websocket" },
       }),
       testEnv
