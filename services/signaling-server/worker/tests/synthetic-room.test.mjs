@@ -82,21 +82,18 @@ test("createRoom derives the room id exactly like the legacy helper", async () =
   const room = await createRoom({ now, ttlMs: 90_000 })
   const { descriptor } = room
   assert.deepEqual(Object.keys(descriptor), [
-    "v",
     "roomId",
     "roomNonce",
     "desktopSigningKey",
     "mobileSigningKey",
     "notAfter",
   ])
-  assert.equal(descriptor.v, 2)
   assert.equal(descriptor.notAfter, now + 90_000)
   assert.equal(base64UrlToBytes(descriptor.roomNonce).byteLength, 16)
   assert.equal(base64UrlToBytes(descriptor.desktopSigningKey).byteLength, 65)
   const legacyDigest = await webcrypto.subtle.digest(
     "SHA-256",
     legacyEncodeFields([
-      2,
       descriptor.roomNonce,
       descriptor.desktopSigningKey,
       descriptor.mobileSigningKey,
@@ -108,7 +105,6 @@ test("createRoom derives the room id exactly like the legacy helper", async () =
   assert.deepEqual(
     Buffer.from(descriptorBytes(descriptor)),
     legacyEncodeFields([
-      2,
       descriptor.roomNonce,
       descriptor.desktopSigningKey,
       descriptor.mobileSigningKey,
@@ -150,7 +146,6 @@ test("a subscribe proof is challenge-bound and verifies with WebCrypto", async (
       ["verify"]
     )
     const legacyBytes = legacyEncodeFields([
-      proof.v,
       proof.roomId,
       proof.role,
       proof.sessionId,

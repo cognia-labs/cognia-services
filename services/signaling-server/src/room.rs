@@ -10,12 +10,16 @@
 //! in room)` and rooms drop to zero immediately when the last socket
 //! disconnects.
 
+use axum::body::Bytes;
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use cognia_signaling_core::limits::{QuotaDecision, RelayByteQuota, DATA_LANE_ROOM_QUOTA_BYTES};
 use cognia_signaling_core::policy::{evaluate_subscribe, RoomLimits, SubscribeDecision};
@@ -30,7 +34,20 @@ pub const PEER_OUTBOUND_BUFFER: usize = 64;
 /// Per-connection identifier. Monotonic within the process; rolls over at
 /// 2^64 which we treat as "never" for practical purposes.
 pub type PeerId = u64;
-type PeerSender = (PeerId, mpsc::Sender<ServerFrame>);
+#[derive(Debug, Clone)]
+pub enum OutboundMessage {
+    Frame(ServerFrame),
+    /// Reference-counted zero-copy binary relay frame.
+    Binary(Bytes),
+}
+
+impl From<ServerFrame> for OutboundMessage {
+    fn from(frame: ServerFrame) -> Self {
+        Self::Frame(frame)
+    }
+}
+
+type PeerSender = (PeerId, mpsc::Sender<OutboundMessage>);
 type RelayPeers = (PeerRole, String, Vec<PeerSender>);
 
 #[derive(Clone)]
@@ -40,13 +57,22 @@ pub struct PeerHandle {
     pub session_id: String,
     pub proof: SubscribeProof,
     pub joined_at_ms: i64,
-    pub tx: mpsc::Sender<ServerFrame>,
+    pub tx: mpsc::Sender<OutboundMessage>,
+    /// Optional disconnect signal woken when the peer is replaced or evicted.
+    pub disconnect: Option<Arc<Notify>>,
+}
+
+pub struct ReplacedPeer {
+    pub role: PeerRole,
+    pub session_id: String,
+    pub tx: mpsc::Sender<OutboundMessage>,
+    pub disconnect: Option<Arc<Notify>>,
 }
 
 pub struct AuthenticatedJoin {
     pub existing: Vec<PeerHandle>,
-    pub others: Vec<mpsc::Sender<ServerFrame>>,
-    pub replaced: Option<mpsc::Sender<ServerFrame>>,
+    pub others: Vec<mpsc::Sender<OutboundMessage>>,
+    pub replaced: Option<ReplacedPeer>,
 }
 
 /// Top-level shared state. Clone freely — both `Arc<Mutex<...>>`. Access is
@@ -120,7 +146,7 @@ impl RoomRegistry {
         &self,
         rendezvous_id: &str,
         handle: PeerHandle,
-    ) -> (Vec<PeerHandle>, Vec<mpsc::Sender<ServerFrame>>) {
+    ) -> (Vec<PeerHandle>, Vec<mpsc::Sender<OutboundMessage>>) {
         let mut rooms = self.rooms.lock();
         let entry = rooms.entry(rendezvous_id.to_string()).or_default();
 
@@ -140,7 +166,7 @@ impl RoomRegistry {
         rendezvous_id: &str,
         handle: PeerHandle,
         limits: &RoomLimits,
-    ) -> Result<(Vec<PeerHandle>, Vec<mpsc::Sender<ServerFrame>>), SubscribeDecision> {
+    ) -> Result<(Vec<PeerHandle>, Vec<mpsc::Sender<OutboundMessage>>), SubscribeDecision> {
         let mut rooms = self.rooms.lock();
         let entry = rooms.entry(rendezvous_id.to_string()).or_default();
 
@@ -169,7 +195,15 @@ impl RoomRegistry {
         let mut rooms = self.rooms.lock();
         let entry = rooms.entry(rendezvous_id.to_string()).or_default();
         let replaced_index = entry.iter().position(|peer| peer.role == handle.role);
-        let replaced = replaced_index.map(|index| entry.remove(index).tx);
+        let replaced = replaced_index.map(|index| {
+            let old = entry.remove(index);
+            ReplacedPeer {
+                role: old.role,
+                session_id: old.session_id,
+                tx: old.tx,
+                disconnect: old.disconnect,
+            }
+        });
         let existing = entry.clone();
         let others = entry.iter().map(|peer| peer.tx.clone()).collect();
         entry.push(handle);
@@ -183,7 +217,7 @@ impl RoomRegistry {
     /// Remove a peer from a room. Returns the other peers' senders so the
     /// caller can emit `peerLeft` to them. If the room becomes empty, the
     /// HashMap entry is dropped.
-    pub fn leave(&self, rendezvous_id: &str, peer_id: PeerId) -> Vec<mpsc::Sender<ServerFrame>> {
+    pub fn leave(&self, rendezvous_id: &str, peer_id: PeerId) -> Vec<mpsc::Sender<OutboundMessage>> {
         let mut rooms = self.rooms.lock();
         let Some(entry) = rooms.get_mut(rendezvous_id) else {
             return Vec::new();
@@ -206,9 +240,9 @@ impl RoomRegistry {
     pub fn leave_all(
         &self,
         peer_id: PeerId,
-    ) -> Vec<(String, PeerRole, String, Vec<mpsc::Sender<ServerFrame>>)> {
+    ) -> Vec<(String, PeerRole, String, Vec<mpsc::Sender<OutboundMessage>>)> {
         let mut rooms = self.rooms.lock();
-        let mut announcements: Vec<(String, PeerRole, String, Vec<mpsc::Sender<ServerFrame>>)> =
+        let mut announcements: Vec<(String, PeerRole, String, Vec<mpsc::Sender<OutboundMessage>>)> =
             Vec::new();
         let mut to_drop: Vec<String> = Vec::new();
         for (rid, peers) in rooms.iter_mut() {
@@ -246,15 +280,26 @@ impl RoomRegistry {
     /// Remove a peer whose bounded outbound queue stopped accepting frames.
     /// The socket task remains alive only long enough to observe that it is no
     /// longer a room member; it cannot relay or receive further room traffic.
-    pub fn evict_slow_peer(&self, rendezvous_id: &str, peer_id: PeerId) {
+    /// Remove a peer whose bounded outbound queue stopped accepting frames,
+    /// wake its disconnect signal so its socket task closes, and return
+    /// `(role, session_id, remaining_others)` so the caller can broadcast `PeerLeft`.
+    pub fn evict_slow_peer(
+        &self,
+        rendezvous_id: &str,
+        peer_id: PeerId,
+    ) -> Option<(PeerRole, String, Vec<mpsc::Sender<OutboundMessage>>)> {
         let mut rooms = self.rooms.lock();
-        let Some(entry) = rooms.get_mut(rendezvous_id) else {
-            return;
-        };
-        entry.retain(|peer| peer.peer_id != peer_id);
+        let entry = rooms.get_mut(rendezvous_id)?;
+        let idx = entry.iter().position(|peer| peer.peer_id == peer_id)?;
+        let evicted = entry.remove(idx);
+        if let Some(notify) = evicted.disconnect {
+            notify.notify_one();
+        }
+        let others: Vec<_> = entry.iter().map(|peer| peer.tx.clone()).collect();
         if entry.is_empty() {
             rooms.remove(rendezvous_id);
         }
+        Some((evicted.role, evicted.session_id, others))
     }
 
     /// Diagnostic — total rooms and total peers across all rooms.
@@ -282,14 +327,13 @@ pub struct RoomRegistryStats {
 mod tests {
     use super::*;
 
-    fn handle(reg: &RoomRegistry, role: PeerRole) -> (PeerHandle, mpsc::Receiver<ServerFrame>) {
+    fn handle(reg: &RoomRegistry, role: PeerRole) -> (PeerHandle, mpsc::Receiver<OutboundMessage>) {
         let (tx, rx) = mpsc::channel(PEER_OUTBOUND_BUFFER);
         let h = PeerHandle {
             peer_id: reg.next_peer_id(),
             role,
             session_id: format!("session-{}", reg.next_peer_id()),
             proof: SubscribeProof {
-                v: 2,
                 room_id: "r".into(),
                 role,
                 session_id: "session".into(),
@@ -301,6 +345,7 @@ mod tests {
             },
             joined_at_ms: 0,
             tx,
+            disconnect: None,
         };
         (h, rx)
     }

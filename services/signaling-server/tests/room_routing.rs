@@ -58,7 +58,6 @@ fn descriptor(seed: u8) -> RoomDescriptor {
         URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes())
     };
     let mut descriptor = RoomDescriptor {
-        v: 2,
         room_id: String::new(),
         room_nonce: URL_SAFE_NO_PAD.encode([seed; 16]),
         desktop_signing_key: encode(&identity(PeerRole::Desktop)),
@@ -76,7 +75,6 @@ async fn subscribe(client: &mut WsClient, descriptor: &RoomDescriptor, role: Pee
     };
     let ephemeral = SigningKey::from_slice(&[3u8; 32]).unwrap();
     let mut proof = SubscribeProof {
-        v: 2,
         room_id: descriptor.room_id.clone(),
         role,
         session_id: format!("session-{}", role.as_str()),
@@ -287,7 +285,6 @@ async fn one_socket_can_join_multiple_self_certifying_rooms() {
     for room in &rooms {
         let ephemeral = SigningKey::from_slice(&[3u8; 32]).unwrap();
         let mut proof = SubscribeProof {
-            v: 2,
             room_id: room.room_id.clone(),
             role: PeerRole::Desktop,
             session_id: format!("session-{}", room.room_nonce),
@@ -384,5 +381,57 @@ async fn upgrade_rid_rejects_mismatched_frame_room() {
     match recv(&mut mismatch).await {
         ServerFrame::Error { code, .. } => assert_eq!(code, "room_mismatch"),
         other => panic!("expected room_mismatch relay error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn binary_data_frame_relays_verbatim_between_subscribed_peers() {
+    use cognia_signaling_core::binary::{
+        encode_binary_data_header, BINARY_DATA_MIN_CIPHERTEXT_BYTES,
+    };
+
+    let (addr, _handle) = serve_for_test().await.expect("server spawn");
+    let room = descriptor(9);
+
+    let mut desktop = connect(addr).await;
+    subscribe(&mut desktop, &room, PeerRole::Desktop).await;
+    assert!(matches!(recv(&mut desktop).await, ServerFrame::Subscribed { .. }));
+
+    let mut mobile = connect(addr).await;
+    subscribe(&mut mobile, &room, PeerRole::Mobile).await;
+    assert!(matches!(recv(&mut mobile).await, ServerFrame::Subscribed { .. }));
+    // Drain PeerJoined on desktop.
+    assert!(matches!(recv(&mut desktop).await, ServerFrame::PeerJoined { .. }));
+
+    let mut wire = Vec::from(encode_binary_data_header(0xdead_beef_cafe_babe, 1));
+    wire.extend_from_slice(&vec![0xAB; BINARY_DATA_MIN_CIPHERTEXT_BYTES + 64]);
+    mobile
+        .send(TgMessage::Binary(wire.clone().into()))
+        .await
+        .unwrap();
+
+    match desktop.next().await.expect("frame").expect("ok") {
+        TgMessage::Binary(received) => assert_eq!(received.as_ref(), wire.as_slice()),
+        other => panic!("expected verbatim Binary relay frame, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn binary_data_frame_before_subscribe_returns_not_subscribed() {
+    use cognia_signaling_core::binary::{
+        encode_binary_data_header, BINARY_DATA_MIN_CIPHERTEXT_BYTES,
+    };
+
+    let (addr, _handle) = serve_for_test().await.expect("server spawn");
+    let mut client = connect(addr).await;
+    consume_challenge(&mut client).await;
+
+    let mut wire = Vec::from(encode_binary_data_header(0x1122_3344_5566_7788, 1));
+    wire.extend_from_slice(&[0u8; BINARY_DATA_MIN_CIPHERTEXT_BYTES]);
+    client.send(TgMessage::Binary(wire.into())).await.unwrap();
+
+    match recv(&mut client).await {
+        ServerFrame::Error { code, .. } => assert_eq!(code, "not_subscribed"),
+        other => panic!("expected not_subscribed Error, got {other:?}"),
     }
 }

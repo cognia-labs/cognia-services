@@ -3,19 +3,32 @@
 //! One instance per `rendezvous_id` (`env.ROOM.idFromName(rid)`). It holds the
 //! room's peers as hibernatable WebSockets accepted via the Durable Objects
 //! WebSocket Hibernation API, so the instance can be evicted from memory
-//! between messages while connections stay open. Per-connection state (role,
-//! join time, rate-limit bucket, source IP, AE sample counter) rides on each
-//! socket's serialized attachment, which survives hibernation.
+//! between messages while connections stay open. Per-connection metadata (role,
+//! room binding, session proof, source IP, sample counter) lives on each
+//! socket's serialized attachment, while ephemeral hot-path rate-limit buckets
+//! and activity timestamps stay in DO memory to avoid per-frame serialization
+//! and storage writes.
 //!
-//! This mirrors the axum server's `ws.rs` + `room.rs` semantics frame-for-frame
-//! (`Subscribe`/`Unsubscribe`/`Relay`/`Ping`, the 8 KiB soft cap, the token
-//! bucket, `not_subscribed`/`frame_too_large`/`rate_limited` errors) so the
-//! existing TS and Rust clients work unchanged against either backend. Room
-//! admission (peer cap, one-desktop-per-room) and the origin allowlist are
-//! evaluated by the SAME `cognia-signaling-core::policy` functions the axum
-//! server uses, so the two deployments cannot diverge.
+//! Cost and scaling invariants (Cloudflare SQLite-backed DO):
+//! - Application keepalive (`{"kind":"ping"}` -> `{"kind":"pong"}`) is handled
+//!   by `set_websocket_auto_response`, so idle rooms truly hibernate with zero
+//!   DO wakeups, zero requests, and zero SQLite writes per ping.
+//! - `websocket_message()` NEVER calls `storage().set_alarm()`. Lease scanning
+//!   runs at low cadence (`LEASE_SCAN_MS = 60_000`), scheduled lazily once per
+//!   active room and rescheduling only inside `alarm()` when sockets remain.
+//! - `alarm()` checks `getWebSocketAutoResponseTimestamp(ws)` so auto-responded
+//!   pings keep live sockets healthy across hibernation.
+//! - Unauthenticated sockets past `challenge_expires_at` are purged before
+//!   counting `SIGNALING_MAX_CONN_PER_IP_PER_ROOM`, blocking per-IP squatting.
+//! - Compact binary data frames (`0xC1 0x01 ...`) are forwarded verbatim via
+//!   `send_with_bytes` with byte-bucket rate limiting and zero JSON parsing.
+
+use std::cell::{Cell, RefCell};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cognia_signaling_core::binary::{
+    is_binary_relay_frame, parse_binary_data_header, BINARY_DATA_MAX_FRAME_BYTES,
+};
 use cognia_signaling_core::limits::{
     max_frame_bytes, relay_quota_message, room_quota_bytes_from, LaneBuckets, QuotaDecision,
     RelayByteQuota, TokenBucket, DATA_LANE_ROOM_QUOTA_ENV, RELAY_QUOTA_EXCEEDED_CODE,
@@ -26,6 +39,7 @@ use cognia_signaling_core::policy::{
 use cognia_signaling_core::proto::{ClientFrame, PeerRole, PeerSnapshot, RelayLane, ServerFrame};
 use cognia_signaling_core::protocol::verify_subscribe_proof;
 use serde::{Deserialize, Serialize};
+use wasm_bindgen::{JsCast, JsValue};
 use worker::*;
 
 /// Legacy single-bucket limit, kept only so an attachment serialized before
@@ -35,20 +49,28 @@ const RATE_REFILL_PER_SEC: u32 = 10;
 /// Fallback caps when the corresponding `wrangler.toml` `[vars]` are unset.
 const DEFAULT_MAX_CONN_PER_IP: usize = 4;
 const DEFAULT_AE_SAMPLE_N: u32 = 10;
-const SOCKET_LEASE_MS: i64 = 45_000;
-const LEASE_SCAN_MS: i64 = 10_000;
+/// Socket inactivity lease. Comfortably above `LEASE_SCAN_MS` and the 20 s
+/// client ping cadence so auto-responded pings keep live connections open while
+/// blackholed sockets are reaped cleanly.
+const SOCKET_LEASE_MS: i64 = 90_000;
+/// Low-frequency lease scan interval (60 s). Never reset on hot messages.
+const LEASE_SCAN_MS: i64 = 60_000;
+const PING_AUTO_REQUEST: &str = r#"{"kind":"ping"}"#;
+const PONG_AUTO_RESPONSE: &str = r#"{"kind":"pong"}"#;
 
-/// State attached to each hibernatable WebSocket. Restored on every message
-/// via `deserialize_attachment`, so it must round-trip through `serde`.
+/// Durable Object storage key for the room's [`RelayByteQuota`].
+const RELAY_QUOTA_KEY: &str = "relay_quota";
+/// Persist quota every 256 KiB (prevents hibernation quota-reset bypass even
+/// for idle-between-burst sockets while costing <= 8,192 writes per 2 GiB day).
+const RELAY_QUOTA_PERSIST_STEP: u64 = 256 * 1024;
+
+/// State attached to each hibernatable WebSocket. Written on state transitions
+/// (connect, subscribe, unsubscribe, sampled hot metrics) rather than every
+/// single relay frame.
 #[derive(Serialize, Deserialize)]
 struct Attachment {
-    /// Room selected by the upgrade URL (`?rid=`). Every later frame must carry
-    /// the same `rendezvousId`; otherwise the DO actor could fan out frames
-    /// whose visible room id does not match the actor that accepted the socket.
     #[serde(default)]
     upgrade_rendezvous_id: String,
-    /// Set once a `Subscribe` frame arrives; until then `Relay` is rejected
-    /// with `not_subscribed`.
     rendezvous_id: Option<String>,
     role: Option<PeerRole>,
     #[serde(default)]
@@ -60,26 +82,19 @@ struct Attachment {
     joined_at_ms: i64,
     #[serde(default)]
     last_activity_ms: i64,
-    /// Pre-lane bucket. Unused once `lanes` exists; retained for attachment
-    /// compatibility (a DO can hibernate across a deploy).
+    /// Pre-lane bucket retained for attachment compatibility across deploys.
     bucket: TokenBucket,
-    /// Per-lane budgets (signal vs data) — see `cognia_signaling_core::limits`.
+    /// Per-lane budgets retained for attachment compatibility; hot rate state
+    /// lives in [`HotSocketState`] while the DO is resident.
     #[serde(default)]
     lanes: LaneBuckets,
-    /// Source IP (`cf-connecting-ip`) captured at accept time, used for the
-    /// per-room per-IP connection cap. `None` when the header was absent.
     #[serde(default)]
     ip: Option<String>,
-    /// Monotonic per-connection counter driving 1-in-N Analytics Engine
-    /// sampling of the hot-path events (relay + per-frame rejections), so a
-    /// flood can't amplify AE writes into a cost-DoS.
     #[serde(default)]
     sample_n: u32,
 }
 
 impl Attachment {
-    /// Retire the membership before notifying peers. A closing WebSocket can
-    /// remain in get_websockets() across alarms and hibernation.
     fn take_subscription(&mut self) -> Option<(String, PeerRole, String)> {
         let room = self.rendezvous_id.take();
         let role = self.role.take();
@@ -112,21 +127,57 @@ impl Attachment {
     }
 }
 
+/// In-memory hot state per resident socket (room has <= 4 sockets so linear
+/// scan over `Vec` avoids `WebSocket: !Hash` and is cache-local).
+///
+/// Caches `(role, rendezvous_id)` after one cold-start hydration pass so the
+/// binary relay fast-path performs **0 `deserialize_attachment` calls**, **0
+/// `state.get_websockets()` FFI calls**, and **0 JSON parses** per frame.
+struct HotSocketState {
+    lanes: LaneBuckets,
+    last_activity_ms: i64,
+    persisted_activity_ms: i64,
+    subscription: Option<(PeerRole, String)>,
+}
+
+enum BinaryRoute {
+    RateLimited,
+    NotSubscribed,
+    Ready {
+        from_role: PeerRole,
+        others: Vec<WebSocket>,
+        refresh_attachment: bool,
+    },
+}
+
 #[durable_object]
 pub struct RoomDurableObject {
     state: State,
     env: Env,
-    /// The room's data-lane byte quota, loaded from storage on first use and
-    /// kept in memory between frames (see [`RoomDurableObject::charge_relay`]).
-    relay_quota: std::cell::RefCell<Option<RelayByteQuota>>,
+    relay_quota: RefCell<Option<RelayByteQuota>>,
+    quota_dirty: Cell<bool>,
+    alarm_scheduled: Cell<bool>,
+    hot_hydrated: Cell<bool>,
+    hot_sockets: RefCell<Vec<(WebSocket, HotSocketState)>>,
 }
 
 impl DurableObject for RoomDurableObject {
     fn new(state: State, env: Env) -> Self {
+        // Answer application-level pings at the Cloudflare edge without waking
+        // the Durable Object, incurring billable duration, or writing alarms.
+        if let Ok(pair) =
+            WebSocketRequestResponsePair::new(PING_AUTO_REQUEST, PONG_AUTO_RESPONSE)
+        {
+            state.set_websocket_auto_response(&pair);
+        }
         Self {
             state,
             env,
-            relay_quota: std::cell::RefCell::new(None),
+            relay_quota: RefCell::new(None),
+            quota_dirty: Cell::new(false),
+            alarm_scheduled: Cell::new(false),
+            hot_hydrated: Cell::new(false),
+            hot_sockets: RefCell::new(Vec::new()),
         }
     }
 
@@ -141,11 +192,13 @@ impl DurableObject for RoomDurableObject {
             return Response::error("missing rid query parameter", 400);
         };
 
-        // Per-room per-IP connection cap. The axum server caps 50/IP process-
-        // wide; a DO only sees its own room, so this bounds how many sockets
-        // one IP can hold in THIS room (a backstop against flooding a known
-        // rid). Cross-room per-IP flooding is the edge's job — see the
-        // Cloudflare Rate Limiting rule documented in wrangler.toml.
+        let now = Date::now().as_millis() as f64;
+        let now_i64 = now as i64;
+
+        // Reap expired unauthenticated sockets BEFORE enforcing the per-IP cap
+        // so abandoned handshakes cannot permanently squat connection slots.
+        self.purge_expired_unauthenticated(now_i64)?;
+
         let ip = req.headers().get("cf-connecting-ip").ok().flatten();
         if let Some(ip_str) = ip.as_deref() {
             let cap = self.max_conn_per_ip();
@@ -157,6 +210,7 @@ impl DurableObject for RoomDurableObject {
                     w.deserialize_attachment::<Attachment>()
                         .ok()
                         .flatten()
+                        .filter(|a| !is_unauthenticated_expired(a.role, a.challenge_expires_at, now_i64))
                         .and_then(|a| a.ip)
                         .as_deref()
                         == Some(ip_str)
@@ -171,19 +225,20 @@ impl DurableObject for RoomDurableObject {
         let pair = WebSocketPair::new()?;
         let server = pair.server;
         self.state.accept_web_socket(&server);
-        let now = Date::now().as_millis() as f64;
         let mut challenge_bytes = [0u8; 32];
         getrandom::fill(&mut challenge_bytes)
             .map_err(|_| Error::RustError("secure random challenge failed".into()))?;
         let challenge = URL_SAFE_NO_PAD.encode(challenge_bytes);
         let attachment = Attachment::fresh(now, ip, upgrade_rendezvous_id, challenge.clone());
         server.serialize_attachment(&attachment)?;
-        self.state.storage().set_alarm(LEASE_SCAN_MS).await?;
+        self.ensure_hot_hydrated()?;
+        self.upsert_hot_socket(&server, now_i64, None);
+        self.ensure_lease_alarm().await?;
         send_frame(
             &server,
             &ServerFrame::Challenge {
                 challenge,
-                issued_at: now as i64,
+                issued_at: now_i64,
                 expires_at: attachment.challenge_expires_at,
             },
         );
@@ -195,30 +250,172 @@ impl DurableObject for RoomDurableObject {
         ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
-        let text = match message {
-            WebSocketIncomingMessage::String(s) => s,
-            // Protocol is text/JSON only. Match the axum server's explicit
-            // rejection rather than silently dropping the frame.
-            WebSocketIncomingMessage::Binary(_) => {
-                send_error(
-                    &ws,
-                    "binary_not_supported",
-                    "binary frames are not supported",
-                );
-                return Ok(());
-            }
-        };
-
         let now = Date::now().as_millis() as f64;
+        let now_i64 = now as i64;
+
+        match message {
+            WebSocketIncomingMessage::Binary(bytes) => {
+                return self.handle_binary_message(&ws, bytes, now, now_i64).await;
+            }
+            WebSocketIncomingMessage::String(text) => {
+                return self.handle_text_message(&ws, text, now, now_i64).await;
+            }
+        }
+    }
+
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        _code: usize,
+        _reason: String,
+        _was_clean: bool,
+    ) -> Result<()> {
+        self.remove_hot_state(&ws);
+        self.flush_dirty_quota().await?;
+        self.announce_left(&ws)?;
+        ws.close::<&str>(None, None)
+    }
+
+    async fn websocket_error(&self, ws: WebSocket, _error: Error) -> Result<()> {
+        self.remove_hot_state(&ws);
+        self.flush_dirty_quota().await?;
+        self.announce_left(&ws)?;
+        ws.close::<&str>(None, None)
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        self.alarm_scheduled.set(false);
+        let now = Date::now().as_millis() as i64;
+        let mut remaining = 0usize;
+        for ws in self.state.get_websockets() {
+            let Some(attach) = ws.deserialize_attachment::<Attachment>()? else {
+                self.remove_hot_state(&ws);
+                let _ = ws.close(Some(4000), Some("lease_expired"));
+                continue;
+            };
+            if is_unauthenticated_expired(attach.role, attach.challenge_expires_at, now) {
+                self.remove_hot_state(&ws);
+                let _ = ws.close(Some(4002), Some("challenge_expired"));
+                self.record("challenge_expired", None, 1.0, 0.0);
+                continue;
+            }
+            let hot_ms = self.hot_last_activity_ms(&ws);
+            let auto_ms = self.auto_response_timestamp_ms(&ws);
+            let last_active = effective_last_activity_ms(attach.last_activity_ms, hot_ms, auto_ms);
+            if is_lease_expired(last_active, now) {
+                self.remove_hot_state(&ws);
+                self.announce_left(&ws)?;
+                let _ = ws.close(Some(4000), Some("lease_expired"));
+                self.record("lease_expired", None, 1.0, 0.0);
+            } else {
+                remaining += 1;
+            }
+        }
+        // Flush dirty < 256 KiB quota even when sockets stay open so periodic
+        // alarm ticks bound hibernation accounting drift.
+        self.flush_dirty_quota().await?;
+        if remaining > 0 {
+            self.state.storage().set_alarm(LEASE_SCAN_MS).await?;
+            self.alarm_scheduled.set(true);
+        }
+        Response::ok("ok")
+    }
+}
+
+impl RoomDurableObject {
+    async fn handle_binary_message(
+        &self,
+        ws: &WebSocket,
+        bytes: Vec<u8>,
+        now: f64,
+        now_i64: i64,
+    ) -> Result<()> {
+        if !is_binary_relay_frame(&bytes) || parse_binary_data_header(&bytes).is_none() {
+            send_error(
+                ws,
+                "binary_not_supported",
+                "binary frames must use binary relay data framing",
+            );
+            return Ok(());
+        }
+        if bytes.len() > BINARY_DATA_MAX_FRAME_BYTES {
+            self.record("frame_too_large", None, 1.0, 0.0);
+            send_error(
+                ws,
+                "frame_too_large",
+                &format!(
+                    "binary frame exceeds {} bytes on the data lane",
+                    BINARY_DATA_MAX_FRAME_BYTES
+                ),
+            );
+            return Ok(());
+        }
+
+        self.ensure_hot_hydrated()?;
+        let (from_role, others, refresh_attachment) =
+            match self.route_hot_binary(ws, bytes.len(), now, now_i64) {
+                BinaryRoute::RateLimited => {
+                    self.remove_hot_state(ws);
+                    self.flush_dirty_quota().await?;
+                    self.announce_left(ws)?;
+                    self.record("rate_limited", None, 1.0, 0.0);
+                    send_error(ws, "rate_limited", "too many frames");
+                    let _ = ws.close(Some(1008), Some("rate_limited"));
+                    return Ok(());
+                }
+                BinaryRoute::NotSubscribed => {
+                    send_error(ws, "not_subscribed", "subscribe to the room before relaying");
+                    return Ok(());
+                }
+                BinaryRoute::Ready {
+                    from_role,
+                    others,
+                    refresh_attachment,
+                } => (from_role, others, refresh_attachment),
+            };
+
+        let egress_bytes = (bytes.len() * others.len()) as u64;
+        if let QuotaDecision::Exceeded { retry_after_ms } =
+            self.charge_relay(egress_bytes, now).await?
+        {
+            self.record("relay_quota_exceeded", Some(from_role.as_str()), 1.0, 0.0);
+            send_error(
+                ws,
+                RELAY_QUOTA_EXCEEDED_CODE,
+                &relay_quota_message(retry_after_ms),
+            );
+            return Ok(());
+        }
+
+        if refresh_attachment {
+            if let Some(mut attach) = ws.deserialize_attachment::<Attachment>()? {
+                attach.last_activity_ms = now_i64;
+                ws.serialize_attachment(&attach)?;
+            }
+        }
+
+        for other in others {
+            let _ = other.send_with_bytes(&bytes);
+        }
+        Ok(())
+    }
+
+    async fn handle_text_message(
+        &self,
+        ws: &WebSocket,
+        text: String,
+        now: f64,
+        now_i64: i64,
+    ) -> Result<()> {
+        // Hydrate resident hot cache BEFORE touching `record_hot_activity` /
+        // `with_hot_state` so text frames after hibernation never insert a
+        // `subscription: None` placeholder that poisons subsequent routing.
+        self.ensure_hot_hydrated()?;
         let mut attach = ws
             .deserialize_attachment::<Attachment>()?
             .unwrap_or_else(|| Attachment::fresh(now, None, String::new(), String::new()));
-        attach.last_activity_ms = now as i64;
-        self.state.storage().set_alarm(LEASE_SCAN_MS).await?;
+        self.record_hot_activity(ws, now_i64);
 
-        // Parse first: the lane is a clear-text field and decides both the
-        // frame cap and the bucket (mirrors the axum server's `ws.rs`). A
-        // frame that fails to parse is charged to the signal lane.
         let parsed: std::result::Result<ClientFrame, _> = serde_json::from_str(&text);
         let lane = match &parsed {
             Ok(ClientFrame::Relay { lane, .. }) => *lane,
@@ -230,10 +427,12 @@ impl DurableObject for RoomDurableObject {
                 text.len(),
                 lane.as_str()
             );
-            self.record_hot(&mut attach, "frame_too_large", None, 0.0);
-            ws.serialize_attachment(&attach)?;
+            if self.record_hot(&mut attach, "frame_too_large", None, 0.0) {
+                attach.last_activity_ms = now_i64;
+                ws.serialize_attachment(&attach)?;
+            }
             send_error(
-                &ws,
+                ws,
                 "frame_too_large",
                 &format!(
                     "frame exceeds {} KiB on the {} lane",
@@ -244,11 +443,17 @@ impl DurableObject for RoomDurableObject {
             return Ok(());
         }
 
-        if !attach.lanes.try_take(lane, now) {
+        let admitted = match lane {
+            RelayLane::Signal => self.try_take_hot_lane(ws, lane, now),
+            RelayLane::Data => self.try_take_hot_data_bytes(ws, text.len(), now),
+        };
+        if !admitted {
             console_log!("signaling: rate_limited lane={}", lane.as_str());
-            self.record_hot(&mut attach, "rate_limited", None, 0.0);
-            let _ = ws.serialize_attachment(&attach);
-            send_error(&ws, "rate_limited", "too many frames");
+            self.remove_hot_state(ws);
+            self.flush_dirty_quota().await?;
+            self.announce_left(ws)?;
+            self.record("rate_limited", attach.role.map(|r| r.as_str()), 1.0, 0.0);
+            send_error(ws, "rate_limited", "too many frames");
             let _ = ws.close(Some(1008), Some("rate_limited"));
             return Ok(());
         }
@@ -256,10 +461,12 @@ impl DurableObject for RoomDurableObject {
         let frame: ClientFrame = match parsed {
             Ok(frame) => frame,
             Err(_) => {
-                self.record_hot(&mut attach, "malformed_frame", None, 0.0);
-                ws.serialize_attachment(&attach)?;
+                if self.record_hot(&mut attach, "malformed_frame", None, 0.0) {
+                    attach.last_activity_ms = now_i64;
+                    ws.serialize_attachment(&attach)?;
+                }
                 send_error(
-                    &ws,
+                    ws,
                     "malformed_frame",
                     "frame did not match expected schema",
                 );
@@ -281,33 +488,25 @@ impl DurableObject for RoomDurableObject {
                         rendezvous_id
                     );
                     self.record(ROOM_MISMATCH_CODE, Some(role.as_str()), 1.0, 0.0);
-                    ws.serialize_attachment(&attach)?;
-                    send_error(&ws, ROOM_MISMATCH_CODE, ROOM_MISMATCH_MESSAGE);
+                    send_error(ws, ROOM_MISMATCH_CODE, ROOM_MISMATCH_MESSAGE);
                     return Ok(());
                 }
                 if attach.rendezvous_id.as_deref() == Some(rendezvous_id.as_str()) {
-                    // Match the axum server: duplicate Subscribe for an
-                    // already-tracked `(socket, rendezvousId)` is a no-op.
-                    ws.serialize_attachment(&attach)?;
                     return Ok(());
                 }
-                if now as i64 > attach.challenge_expires_at
-                    || verify_subscribe_proof(&descriptor, &proof, &attach.challenge, now as i64)
+                if now_i64 > attach.challenge_expires_at
+                    || verify_subscribe_proof(&descriptor, &proof, &attach.challenge, now_i64)
                         .is_err()
                 {
                     self.record("auth_failed", Some(role.as_str()), 1.0, 0.0);
-                    ws.serialize_attachment(&attach)?;
                     send_error(
-                        &ws,
+                        ws,
                         "auth_failed",
                         "signaling subscription authentication failed",
                     );
                     return Ok(());
                 }
-                // Existing *subscribed* peers — both for the policy check and
-                // the `Subscribed.peers` reply (peer_snapshots already filters
-                // to peers that carry a role).
-                for old in self.subscribed_others(&ws, &rendezvous_id)? {
+                for old in self.subscribed_others(ws, &rendezvous_id)? {
                     if old
                         .deserialize_attachment::<Attachment>()?
                         .and_then(|old_attach| old_attach.role)
@@ -318,33 +517,37 @@ impl DurableObject for RoomDurableObject {
                             "session_replaced",
                             "a newer authenticated session took over this role",
                         );
+                        self.remove_hot_state(&old);
                         self.announce_left(&old)?;
                         let _ = old.close(Some(4001), Some("session_replaced"));
                     }
                 }
-                let peers = self.peer_snapshots(&ws, &rendezvous_id)?;
+                let peers = self.peer_snapshots(ws, &rendezvous_id)?;
 
                 attach.rendezvous_id = Some(rendezvous_id.clone());
                 attach.role = Some(role);
                 attach.session_id = Some(proof.session_id.clone());
                 attach.proof = Some(proof.as_ref().clone());
+                attach.last_activity_ms = now_i64;
                 ws.serialize_attachment(&attach)?;
+                self.ensure_hot_hydrated()?;
+                self.set_hot_subscription(ws, Some((role, rendezvous_id.clone())), now_i64);
 
                 send_frame(
-                    &ws,
+                    ws,
                     &ServerFrame::Subscribed {
                         rendezvous_id: rendezvous_id.clone(),
                         peers,
                     },
                 );
-                for other in self.subscribed_others(&ws, &rendezvous_id)? {
+                for other in self.subscribed_others(ws, &rendezvous_id)? {
                     send_frame(
                         &other,
                         &ServerFrame::PeerJoined {
                             rendezvous_id: rendezvous_id.clone(),
                             peer: PeerSnapshot {
                                 proof: proof.as_ref().clone(),
-                                joined_at_ms: now as i64,
+                                joined_at_ms: now_i64,
                             },
                         },
                     );
@@ -364,19 +567,19 @@ impl DurableObject for RoomDurableObject {
                         1.0,
                         0.0,
                     );
-                    ws.serialize_attachment(&attach)?;
-                    send_error(&ws, ROOM_MISMATCH_CODE, ROOM_MISMATCH_MESSAGE);
+                    send_error(ws, ROOM_MISMATCH_CODE, ROOM_MISMATCH_MESSAGE);
                     return Ok(());
                 }
                 if attach.rendezvous_id.as_deref() != Some(rendezvous_id.as_str()) {
-                    ws.serialize_attachment(&attach)?;
                     return Ok(());
                 }
                 let departed = attach.take_subscription();
+                attach.last_activity_ms = now_i64;
                 ws.serialize_attachment(&attach)?;
+                self.set_hot_subscription(ws, None, now_i64);
                 if let Some((_, role, session_id)) = departed {
                     self.record("peer_left", Some(role.as_str()), 1.0, 0.0);
-                    for other in self.subscribed_others(&ws, &rendezvous_id)? {
+                    for other in self.subscribed_others(ws, &rendezvous_id)? {
                         send_frame(
                             &other,
                             &ServerFrame::PeerLeft {
@@ -400,78 +603,68 @@ impl DurableObject for RoomDurableObject {
                 ) {
                     let role = attach.role.map(|r| r.as_str());
                     self.record_hot(&mut attach, ROOM_MISMATCH_CODE, role, 0.0);
-                    ws.serialize_attachment(&attach)?;
-                    send_error(&ws, ROOM_MISMATCH_CODE, ROOM_MISMATCH_MESSAGE);
+                    send_error(ws, ROOM_MISMATCH_CODE, ROOM_MISMATCH_MESSAGE);
                     return Ok(());
                 }
                 let Some(from_role) = attach.role else {
                     self.record_hot(&mut attach, "not_subscribed", None, 0.0);
-                    ws.serialize_attachment(&attach)?;
                     send_error(
-                        &ws,
+                        ws,
                         "not_subscribed",
                         "subscribe to the room before relaying",
                     );
                     return Ok(());
                 };
                 let Some(from_session_id) = attach.session_id.clone() else {
-                    send_error(&ws, "not_subscribed", "missing authenticated session");
+                    send_error(ws, "not_subscribed", "missing authenticated session");
                     return Ok(());
                 };
                 if attach.rendezvous_id.as_deref() != Some(rendezvous_id.as_str()) {
                     self.record_hot(&mut attach, "not_subscribed", None, 0.0);
-                    ws.serialize_attachment(&attach)?;
                     send_error(
-                        &ws,
+                        ws,
                         "not_subscribed",
                         "subscribe to the room before relaying",
                     );
                     return Ok(());
                 }
-                // Fan out ONLY to subscribed peers. A socket that connected but
-                // never subscribed must not receive relayed envelopes — this is
-                // what keeps the Worker from silently leaking SDP/ICE to a
-                // passive observer who knows the rid (matches axum, where
-                // unsubscribed sockets are simply not in the room registry).
-                let others = self.subscribed_others(&ws, &rendezvous_id)?;
+                let others = self.subscribed_others(ws, &rendezvous_id)?;
                 if lane == RelayLane::Data {
-                    // Same rule as the axum server: data-lane egress is charged
-                    // per delivered copy, and an over-quota frame is refused
-                    // with the socket left open for signalling.
                     let bytes = (payload.len() * others.len()) as u64;
                     if let QuotaDecision::Exceeded { retry_after_ms } =
                         self.charge_relay(bytes, now).await?
                     {
                         console_log!("signaling: relay_quota_exceeded");
                         self.record_hot(&mut attach, "relay_quota_exceeded", None, 0.0);
-                        ws.serialize_attachment(&attach)?;
                         send_error(
-                            &ws,
+                            ws,
                             RELAY_QUOTA_EXCEEDED_CODE,
                             &relay_quota_message(retry_after_ms),
                         );
                         return Ok(());
                     }
                 }
-                // `relay` keeps its historical meaning (every lane); the data
-                // lane also lands in `relay_data` with the egress byte count in
-                // `double2`, so `SUM(double1 * double2)` over that event is the
-                // relayed-bytes figure the cost dashboard wants.
-                self.record_hot(
+                let mut should_persist = self.record_hot(
                     &mut attach,
                     "relay",
                     Some(from_role.as_str()),
                     others.len() as f64,
                 );
                 if lane == RelayLane::Data {
-                    self.record_hot(
+                    should_persist |= self.record_hot(
                         &mut attach,
                         "relay_data",
                         Some(from_role.as_str()),
                         (payload.len() * others.len()) as f64,
                     );
                 }
-                ws.serialize_attachment(&attach)?;
+                // Persist attachment only on sampled boundaries (or if older
+                // than 30 s) so active relay traffic does not re-serialize the
+                // entire SubscribeProof on every frame.
+                if should_persist || now_i64.saturating_sub(attach.last_activity_ms) >= 30_000 {
+                    attach.last_activity_ms = now_i64;
+                    ws.serialize_attachment(&attach)?;
+                }
                 for other in others {
                     send_frame(
                         &other,
@@ -487,67 +680,242 @@ impl DurableObject for RoomDurableObject {
             }
 
             ClientFrame::Ping => {
-                // Normally answered by auto-response without waking the DO;
-                // this is the fallback when the frame reaches a handler.
-                ws.serialize_attachment(&attach)?;
-                send_frame(&ws, &ServerFrame::Pong);
+                // Fallback when a client formats JSON with whitespace that
+                // misses the exact-match `set_websocket_auto_response` pair.
+                if now_i64.saturating_sub(attach.last_activity_ms) >= 30_000 {
+                    attach.last_activity_ms = now_i64;
+                    ws.serialize_attachment(&attach)?;
+                }
+                send_frame(ws, &ServerFrame::Pong);
             }
         }
 
         Ok(())
     }
 
-    async fn websocket_close(
-        &self,
-        ws: WebSocket,
-        _code: usize,
-        _reason: String,
-        _was_clean: bool,
-    ) -> Result<()> {
-        self.announce_left(&ws)?;
-        // Complete the close handshake even on runtimes without automatic
-        // close replies; otherwise the socket can stay in CLOSING indefinitely.
-        ws.close::<&str>(None, None)
+    async fn ensure_lease_alarm(&self) -> Result<()> {
+        if self.alarm_scheduled.get() {
+            return Ok(());
+        }
+        if self.state.storage().get_alarm().await?.is_some() {
+            self.alarm_scheduled.set(true);
+            return Ok(());
+        }
+        self.state.storage().set_alarm(LEASE_SCAN_MS).await?;
+        self.alarm_scheduled.set(true);
+        Ok(())
     }
 
-    async fn websocket_error(&self, ws: WebSocket, _error: Error) -> Result<()> {
-        self.announce_left(&ws)?;
-        ws.close::<&str>(None, None)
-    }
-
-    async fn alarm(&self) -> Result<Response> {
-        let now = Date::now().as_millis() as i64;
-        let mut remaining = 0usize;
+    fn purge_expired_unauthenticated(&self, now_i64: i64) -> Result<()> {
         for ws in self.state.get_websockets() {
-            let stale = ws
-                .deserialize_attachment::<Attachment>()?
-                .map(|attachment| {
-                    now.saturating_sub(attachment.last_activity_ms) >= SOCKET_LEASE_MS
-                })
-                .unwrap_or(true);
-            if stale {
-                self.announce_left(&ws)?;
-                let _ = ws.close(Some(4000), Some("lease_expired"));
-                self.record("lease_expired", None, 1.0, 0.0);
-            } else {
-                remaining += 1;
+            let Some(mut attach) = ws.deserialize_attachment::<Attachment>()? else {
+                continue;
+            };
+            if is_unauthenticated_expired(attach.role, attach.challenge_expires_at, now_i64) {
+                // Clear `ip` and persist before `ws.close()` because Cloudflare's
+                // `getWebSockets()` still includes `CLOSING` sockets during the
+                // same tick until the close handshake finishes.
+                attach.ip = None;
+                let _ = ws.serialize_attachment(&attach);
+                self.remove_hot_state(&ws);
+                let _ = ws.close(Some(4002), Some("challenge_expired"));
+                self.record("challenge_expired", None, 1.0, 0.0);
             }
         }
-        if remaining > 0 {
-            self.state.storage().set_alarm(LEASE_SCAN_MS).await?;
-        }
-        Response::ok("ok")
+        Ok(())
     }
-}
 
-/// Durable Object storage key for the room's [`RelayByteQuota`].
-const RELAY_QUOTA_KEY: &str = "relay_quota";
-/// The in-memory quota is written back each time its usage crosses another
-/// multiple of this, so an eviction loses at most this much accounting while
-/// a busy room does not pay a storage write per frame.
-const RELAY_QUOTA_PERSIST_STEP: u64 = 1024 * 1024;
+    fn auto_response_timestamp_ms(&self, ws: &WebSocket) -> Option<i64> {
+        let raw_state: &JsValue = self.state.as_raw().as_ref();
+        let method = js_sys::Reflect::get(
+            raw_state,
+            &JsValue::from_str("getWebSocketAutoResponseTimestamp"),
+        )
+        .ok()?;
+        let func = method.dyn_ref::<js_sys::Function>()?;
+        let raw_ws: &JsValue = ws.as_ref().as_ref();
+        let result = func.call1(raw_state, raw_ws).ok()?;
+        if result.is_null() || result.is_undefined() {
+            return None;
+        }
+        let date = result.dyn_into::<js_sys::Date>().ok()?;
+        let millis = date.get_time();
+        millis.is_finite().then_some(millis as i64)
+    }
 
-impl RoomDurableObject {
+    /// Hydrate resident in-memory hot socket metadata from attachments once
+    /// after DO cold start / wake from hibernation.
+    fn ensure_hot_hydrated(&self) -> Result<()> {
+        if self.hot_hydrated.get() {
+            return Ok(());
+        }
+        let mut slots = self.hot_sockets.borrow_mut();
+        for ws in self.state.get_websockets() {
+            let (lanes, last_activity_ms, subscription) =
+                match ws.deserialize_attachment::<Attachment>()? {
+                    Some(attach) => (
+                        attach.lanes,
+                        attach.last_activity_ms,
+                        attach.role.zip(attach.rendezvous_id),
+                    ),
+                    None => (LaneBuckets::new(), 0, None),
+                };
+            if let Some((_, existing_state)) = slots.iter_mut().find(|(existing, _)| existing == &ws)
+            {
+                // Defense-in-depth: hydrate subscription & persisted activity
+                // even if an entry was created before hydration completed.
+                existing_state.subscription = subscription;
+                existing_state.persisted_activity_ms = last_activity_ms;
+                existing_state.last_activity_ms =
+                    existing_state.last_activity_ms.max(last_activity_ms);
+                continue;
+            }
+            slots.push((
+                ws,
+                HotSocketState {
+                    lanes,
+                    last_activity_ms,
+                    persisted_activity_ms: last_activity_ms,
+                    subscription,
+                },
+            ));
+        }
+        self.hot_hydrated.set(true);
+        Ok(())
+    }
+
+    fn upsert_hot_socket(
+        &self,
+        ws: &WebSocket,
+        now_i64: i64,
+        subscription: Option<(PeerRole, String)>,
+    ) {
+        let mut slots = self.hot_sockets.borrow_mut();
+        if let Some((_, state)) = slots.iter_mut().find(|(s, _)| s == ws) {
+            state.last_activity_ms = now_i64;
+            state.persisted_activity_ms = now_i64;
+            state.subscription = subscription;
+            return;
+        }
+        slots.push((
+            ws.clone(),
+            HotSocketState {
+                lanes: LaneBuckets::new(),
+                last_activity_ms: now_i64,
+                persisted_activity_ms: now_i64,
+                subscription,
+            },
+        ));
+    }
+
+    fn set_hot_subscription(
+        &self,
+        ws: &WebSocket,
+        subscription: Option<(PeerRole, String)>,
+        now_i64: i64,
+    ) {
+        self.with_hot_state(ws, |state| {
+            state.subscription = subscription;
+            state.last_activity_ms = now_i64;
+            state.persisted_activity_ms = now_i64;
+        });
+    }
+
+    /// Single-borrow hot-path router for binary relay frames: updates activity,
+    /// checks the byte-rate bucket, verifies sender subscription, and collects
+    /// subscribed peer sockets without touching JS/attachment serialization.
+    fn route_hot_binary(
+        &self,
+        ws: &WebSocket,
+        bytes_len: usize,
+        now: f64,
+        now_i64: i64,
+    ) -> BinaryRoute {
+        let mut slots = self.hot_sockets.borrow_mut();
+        let Some(sender_idx) = slots.iter().position(|(s, _)| s == ws) else {
+            return BinaryRoute::NotSubscribed;
+        };
+        let (from_role, rendezvous_id, refresh_attachment) = {
+            let sender = &mut slots[sender_idx].1;
+            sender.last_activity_ms = now_i64;
+            if !sender.lanes.try_take_data_bytes(bytes_len, now) {
+                return BinaryRoute::RateLimited;
+            }
+            let Some((role, rid)) = sender.subscription.clone() else {
+                return BinaryRoute::NotSubscribed;
+            };
+            let refresh = now_i64.saturating_sub(sender.persisted_activity_ms) >= 30_000;
+            if refresh {
+                sender.persisted_activity_ms = now_i64;
+            }
+            (role, rid, refresh)
+        };
+        let mut others = Vec::with_capacity(slots.len().saturating_sub(1));
+        for (idx, (other_ws, other_state)) in slots.iter().enumerate() {
+            if idx == sender_idx {
+                continue;
+            }
+            if other_state
+                .subscription
+                .as_ref()
+                .map(|(_, rid)| rid.as_str())
+                == Some(rendezvous_id.as_str())
+            {
+                others.push(other_ws.clone());
+            }
+        }
+        BinaryRoute::Ready {
+            from_role,
+            others,
+            refresh_attachment,
+        }
+    }
+
+    fn with_hot_state<R>(&self, ws: &WebSocket, f: impl FnOnce(&mut HotSocketState) -> R) -> R {
+        let mut slots = self.hot_sockets.borrow_mut();
+        if let Some((_, state)) = slots.iter_mut().find(|(s, _)| s == ws) {
+            return f(state);
+        }
+        slots.push((
+            ws.clone(),
+            HotSocketState {
+                lanes: LaneBuckets::new(),
+                last_activity_ms: 0,
+                persisted_activity_ms: 0,
+                subscription: None,
+            },
+        ));
+        let (_, state) = slots.last_mut().expect("pushed entry");
+        f(state)
+    }
+
+    fn record_hot_activity(&self, ws: &WebSocket, now_i64: i64) {
+        self.with_hot_state(ws, |state| {
+            state.last_activity_ms = now_i64;
+        });
+    }
+
+    fn hot_last_activity_ms(&self, ws: &WebSocket) -> Option<i64> {
+        self.hot_sockets
+            .borrow()
+            .iter()
+            .find(|(s, _)| s == ws)
+            .map(|(_, state)| state.last_activity_ms)
+            .filter(|&ms| ms > 0)
+    }
+
+    fn try_take_hot_lane(&self, ws: &WebSocket, lane: RelayLane, now: f64) -> bool {
+        self.with_hot_state(ws, |state| state.lanes.try_take(lane, now))
+    }
+
+    fn try_take_hot_data_bytes(&self, ws: &WebSocket, bytes: usize, now: f64) -> bool {
+        self.with_hot_state(ws, |state| state.lanes.try_take_data_bytes(bytes, now))
+    }
+
+    fn remove_hot_state(&self, ws: &WebSocket) {
+        self.hot_sockets.borrow_mut().retain(|(s, _)| s != ws);
+    }
+
     fn relay_quota_bytes(&self) -> u64 {
         room_quota_bytes_from(
             self.env
@@ -558,8 +926,10 @@ impl RoomDurableObject {
         )
     }
 
-    /// Charge `bytes` of data-lane egress to this room.
     async fn charge_relay(&self, bytes: u64, now_ms: f64) -> Result<QuotaDecision> {
+        if bytes == 0 {
+            return Ok(QuotaDecision::Allowed { remaining: self.relay_quota_bytes() });
+        }
         if self.relay_quota.borrow().is_none() {
             let stored = self
                 .state
@@ -569,8 +939,6 @@ impl RoomDurableObject {
                 .ok()
                 .flatten();
             let limit = self.relay_quota_bytes();
-            // A limit changed by redeploy applies at the next window; a stored
-            // window is otherwise kept so eviction cannot reset the budget.
             let quota = match stored {
                 Some(q) if q.limit_bytes() == limit => q,
                 _ => RelayByteQuota::new(limit),
@@ -586,12 +954,28 @@ impl RoomDurableObject {
             let persist = after < before
                 || after / RELAY_QUOTA_PERSIST_STEP != before / RELAY_QUOTA_PERSIST_STEP
                 || matches!(decision, QuotaDecision::Exceeded { .. });
+            if after != before {
+                self.quota_dirty.set(!persist);
+            }
             (decision, persist.then(|| quota.clone()))
         };
         if let Some(quota) = snapshot {
             self.state.storage().put(RELAY_QUOTA_KEY, quota).await?;
         }
         Ok(decision)
+    }
+
+    /// Persist un-flushed data-lane accounting when a socket closes so short
+    /// < 1 MiB bursts cannot bypass the 24 h room quota by hibernating.
+    async fn flush_dirty_quota(&self) -> Result<()> {
+        if !self.quota_dirty.replace(false) {
+            return Ok(());
+        }
+        let snapshot = self.relay_quota.borrow().clone();
+        if let Some(quota) = snapshot {
+            self.state.storage().put(RELAY_QUOTA_KEY, quota).await?;
+        }
+        Ok(())
     }
 
     fn max_conn_per_ip(&self) -> usize {
@@ -614,13 +998,6 @@ impl RoomDurableObject {
             .unwrap_or(default)
     }
 
-    /// Best-effort metric: one Analytics Engine data point per recorded event
-    /// (blob1 = event, blob2 = role, double1 = sample weight, double2 =
-    /// fanout). `weight` is the 1-in-N sampling factor for hot events so
-    /// `SUM(double1)` extrapolates the true count; state-change events pass
-    /// `1.0`. No-ops when the `METRICS` binding isn't configured, so the relay
-    /// never depends on it. Query via the AE SQL API, e.g.
-    /// `SELECT blob1, SUM(double1) FROM METRICS GROUP BY blob1`.
     fn record(&self, event: &str, role: Option<&str>, weight: f64, fanout: f64) {
         let Ok(dataset) = self.env.analytics_engine("METRICS") else {
             return;
@@ -633,19 +1010,25 @@ impl RoomDurableObject {
             .write_to(&dataset);
     }
 
-    /// Record a high-frequency event with 1-in-N sampling. Advances the
-    /// per-connection counter (caller must serialize the attachment afterward
-    /// so the counter survives hibernation).
-    fn record_hot(&self, attach: &mut Attachment, event: &str, role: Option<&str>, fanout: f64) {
+    /// Returns `true` when this call emitted a sampled metric (useful as a
+    /// low-frequency trigger to persist the attachment counter).
+    fn record_hot(
+        &self,
+        attach: &mut Attachment,
+        event: &str,
+        role: Option<&str>,
+        fanout: f64,
+    ) -> bool {
         let n = self.ae_sample_n().max(1);
         attach.sample_n = attach.sample_n.wrapping_add(1);
         if attach.sample_n.is_multiple_of(n) {
             self.record(event, role, n as f64, fanout);
+            true
+        } else {
+            false
         }
     }
 
-    /// Every connected socket except `current` (`WebSocket` compares by JS
-    /// reference identity).
     fn others(&self, current: &WebSocket) -> Vec<WebSocket> {
         self.state
             .get_websockets()
@@ -654,14 +1037,24 @@ impl RoomDurableObject {
             .collect()
     }
 
-    /// `others`, restricted to sockets that have actually subscribed (carry a
-    /// role). Used for every fan-out (relay, PeerJoined, PeerLeft) so an
-    /// unsubscribed observer receives nothing.
     fn subscribed_others(
         &self,
         current: &WebSocket,
         rendezvous_id: &str,
     ) -> Result<Vec<WebSocket>> {
+        if self.hot_hydrated.get() {
+            let slots = self.hot_sockets.borrow();
+            let mut out = Vec::with_capacity(slots.len().saturating_sub(1));
+            for (other, state) in slots.iter() {
+                if other != current
+                    && state.subscription.as_ref().map(|(_, rid)| rid.as_str())
+                        == Some(rendezvous_id)
+                {
+                    out.push(other.clone());
+                }
+            }
+            return Ok(out);
+        }
         let mut out = Vec::new();
         for other in self.others(current) {
             if let Some(attach) = other.deserialize_attachment::<Attachment>()? {
@@ -673,8 +1066,6 @@ impl RoomDurableObject {
         Ok(out)
     }
 
-    /// Build the `Subscribed.peers` list from the other sockets' attachments,
-    /// skipping any that haven't subscribed (no role) yet.
     fn peer_snapshots(
         &self,
         current: &WebSocket,
@@ -697,14 +1088,19 @@ impl RoomDurableObject {
         Ok(peers)
     }
 
-    /// Persist retirement before fan-out, so takeover, lease scans and a
-    /// later close/error callback can announce each session at most once.
     fn announce_left(&self, ws: &WebSocket) -> Result<()> {
         let Some(mut attach) = ws.deserialize_attachment::<Attachment>()? else {
             return Ok(());
         };
         let departed = attach.take_subscription();
+        // Release per-IP slot on closing paths even while the socket is CLOSING.
+        attach.ip = None;
         ws.serialize_attachment(&attach)?;
+        if self.hot_hydrated.get() {
+            if let Some((_, state)) = self.hot_sockets.borrow_mut().iter_mut().find(|(s, _)| s == ws) {
+                state.subscription = None;
+            }
+        }
         let Some((rendezvous_id, role, session_id)) = departed else {
             return Ok(());
         };
@@ -723,6 +1119,28 @@ impl RoomDurableObject {
         }
         Ok(())
     }
+}
+
+fn effective_last_activity_ms(
+    attach_ms: i64,
+    hot_ms: Option<i64>,
+    auto_response_ms: Option<i64>,
+) -> i64 {
+    attach_ms
+        .max(hot_ms.unwrap_or(0))
+        .max(auto_response_ms.unwrap_or(0))
+}
+
+fn is_unauthenticated_expired(
+    role: Option<PeerRole>,
+    challenge_expires_at: i64,
+    now_ms: i64,
+) -> bool {
+    role.is_none() && now_ms > challenge_expires_at
+}
+
+fn is_lease_expired(last_activity_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(last_activity_ms) >= SOCKET_LEASE_MS
 }
 
 fn send_frame(ws: &WebSocket, frame: &ServerFrame) {
@@ -751,7 +1169,6 @@ mod tests {
         attachment.role = Some(PeerRole::Desktop);
         attachment.session_id = Some("old-session".into());
         attachment.proof = Some(cognia_signaling_core::proto::SubscribeProof {
-            v: 2,
             room_id: "room".into(),
             role: PeerRole::Desktop,
             session_id: "old-session".into(),
@@ -790,5 +1207,30 @@ mod tests {
         assert!(attachment.rendezvous_id.is_none());
         assert!(attachment.role.is_none());
         assert!(attachment.proof.is_none());
+    }
+
+    #[test]
+    fn auto_response_timestamp_keeps_hibernating_socket_alive() {
+        let attach_ms = 1_000;
+        let now = attach_ms + SOCKET_LEASE_MS + 10_000;
+        // Without auto-response activity, the lease is expired.
+        assert!(is_lease_expired(
+            effective_last_activity_ms(attach_ms, None, None),
+            now
+        ));
+        // With an edge auto-responded ping 15 s ago, the socket stays healthy.
+        let effective = effective_last_activity_ms(attach_ms, None, Some(now - 15_000));
+        assert!(!is_lease_expired(effective, now));
+    }
+
+    #[test]
+    fn unauthenticated_sockets_expire_after_challenge_deadline_only() {
+        assert!(!is_unauthenticated_expired(None, 5_000, 5_000));
+        assert!(is_unauthenticated_expired(None, 5_000, 5_001));
+        assert!(!is_unauthenticated_expired(
+            Some(PeerRole::Desktop),
+            5_000,
+            100_000
+        ));
     }
 }

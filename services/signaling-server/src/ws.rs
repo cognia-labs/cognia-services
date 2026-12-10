@@ -14,7 +14,8 @@
 //! tracking: no auth, no quota DB, no observability beyond `tracing` logs.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{
@@ -29,10 +30,13 @@ use cognia_signaling_core::policy::{
     is_origin_allowed, rendezvous_id_matches_upgrade_room, ROOM_MISMATCH_CODE,
     ROOM_MISMATCH_MESSAGE,
 };
+use cognia_signaling_core::binary::{
+    is_binary_relay_frame, parse_binary_data_header, BINARY_DATA_MAX_FRAME_BYTES,
+};
 use cognia_signaling_core::protocol::verify_subscribe_proof;
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -43,7 +47,7 @@ use crate::{
     },
     metrics::RejectReason,
     proto::{ClientFrame, PeerRole, PeerSnapshot, RelayLane, ServerFrame},
-    room::{PeerHandle, PEER_OUTBOUND_BUFFER},
+    room::{OutboundMessage, PeerHandle, PEER_OUTBOUND_BUFFER},
     AppState,
 };
 
@@ -76,7 +80,7 @@ pub async fn ws_upgrade(
     // the explicit HTTPS split-origin allowlist. Checked before the per-IP gate
     // so a cross-origin probe doesn't consume a connection slot.
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    let request_origin = request_origin(&headers);
+    let request_origin = request_origin(&headers, state.trust_proxy_headers);
     if !is_origin_allowed(origin, request_origin.as_deref(), &state.allowed_origins) {
         warn!(
             target: "signaling",
@@ -110,16 +114,23 @@ pub async fn ws_upgrade(
         .on_upgrade(move |socket| handle_socket(state, socket, acquired, upgrade_rendezvous_id)))
 }
 
-fn request_origin(headers: &HeaderMap) -> Option<String> {
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| *value == "https" || *value == "http")
-        .unwrap_or("http");
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))
+fn request_origin(headers: &HeaderMap, trust_proxy_headers: bool) -> Option<String> {
+    let scheme = if trust_proxy_headers {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| *value == "https" || *value == "http")
+            .unwrap_or("http")
+    } else {
+        "http"
+    };
+    let host_header = if trust_proxy_headers {
+        headers.get("x-forwarded-host").or_else(|| headers.get("host"))
+    } else {
+        headers.get("host")
+    };
+    let host = host_header
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.contains([',', '/', '\\', ' ']))?;
@@ -136,40 +147,80 @@ async fn handle_socket(
     // function return (normal or panic) releases the per-IP slot.
     let peer_id = state.registry.next_peer_id();
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<ServerFrame>(PEER_OUTBOUND_BUFFER);
+    let (tx, mut rx) = mpsc::channel::<OutboundMessage>(PEER_OUTBOUND_BUFFER);
     let mut buckets = LaneBuckets::new();
     let mut subscribed_rooms: Vec<(String, PeerRole, String)> = Vec::new();
+    let disconnect = Arc::new(Notify::new());
+    let connect_started = Instant::now();
     let challenge_issued_at = now_ms();
     let challenge_expires_at =
         challenge_issued_at.saturating_add(SUBSCRIBE_DEADLINE.as_millis() as i64);
     let mut challenge_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut challenge_bytes);
     let challenge = URL_SAFE_NO_PAD.encode(challenge_bytes);
-    let _ = tx.try_send(ServerFrame::Challenge {
+    let _ = tx.try_send(OutboundMessage::Frame(ServerFrame::Challenge {
         challenge: challenge.clone(),
         issued_at: challenge_issued_at,
         expires_at: challenge_expires_at,
-    });
+    }));
 
     debug!(target: "signaling", peer_id, "connection opened");
 
     // Outbound pump: forward ServerFrames to the WS sink.
     let outbound = tokio::spawn(async move {
+        const MAX_BATCH_FRAMES: usize = 16;
+        const MAX_BATCH_BYTES: usize = 512 * 1024;
+        let to_wire = |msg: OutboundMessage| -> Option<(Message, usize)> {
+            match msg {
+                OutboundMessage::Frame(frame) => match serde_json::to_string(&frame) {
+                    Ok(text) => {
+                        let len = text.len();
+                        Some((Message::Text(text.into()), len))
+                    }
+                    Err(e) => {
+                        warn!(target: "signaling", error = %e, "serialize failed");
+                        None
+                    }
+                },
+                OutboundMessage::Binary(bytes) => {
+                    let len = bytes.len();
+                    Some((Message::Binary(bytes), len))
+                }
+            }
+        };
         let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
         // Skip the first immediate tick.
         keepalive.tick().await;
         loop {
             tokio::select! {
-                maybe_frame = rx.recv() => {
-                    let Some(frame) = maybe_frame else { break };
-                    let text = match serde_json::to_string(&frame) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!(target: "signaling", error = %e, "serialize failed");
-                            continue;
+                maybe_msg = rx.recv() => {
+                    let Some(first) = maybe_msg else { break };
+                    let mut queued_frames = 0usize;
+                    let mut queued_bytes = 0usize;
+                    if let Some((wire, len)) = to_wire(first) {
+                        if sink.feed(wire).await.is_err() {
+                            break;
                         }
-                    };
-                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        queued_frames += 1;
+                        queued_bytes += len;
+                    }
+                    // Coalesce immediately available queued frames into a single
+                    // TCP flush to cut syscalls during multi-chunk bursts.
+                    while queued_frames < MAX_BATCH_FRAMES && queued_bytes < MAX_BATCH_BYTES {
+                        match rx.try_recv() {
+                            Ok(next) => {
+                                if let Some((wire, len)) = to_wire(next) {
+                                    if sink.feed(wire).await.is_err() {
+                                        return;
+                                    }
+                                    queued_frames += 1;
+                                    queued_bytes += len;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if queued_frames > 0 && sink.flush().await.is_err() {
                         break;
                     }
                 }
@@ -183,12 +234,45 @@ async fn handle_socket(
     });
 
     // Inbound loop: dispatch ClientFrames.
+    // Unauthenticated sockets must subscribe within SUBSCRIBE_DEADLINE (5s)
+    // regardless of WS Pong keepalives, matching Cloudflare DO challenge expiry.
     loop {
-        let next = match tokio::time::timeout(SOCKET_LEASE, stream.next()).await {
-            Ok(next) => next,
-            Err(_) => {
-                debug!(target: "signaling", peer_id, "socket lease expired");
+        let wait_timeout = if subscribed_rooms.is_empty() {
+            let Some(remaining) = SUBSCRIBE_DEADLINE.checked_sub(connect_started.elapsed()) else {
+                debug!(target: "signaling", peer_id, "challenge deadline expired");
+                let _ = tx
+                    .send(OutboundMessage::Frame(ServerFrame::Error {
+                        code: "challenge_expired".into(),
+                        message: "signaling challenge expired before subscribe".into(),
+                    }))
+                    .await;
                 break;
+            };
+            remaining
+        } else {
+            SOCKET_LEASE
+        };
+        let next = tokio::select! {
+            _ = disconnect.notified() => {
+                debug!(target: "signaling", peer_id, "socket evicted or replaced");
+                break;
+            }
+            res = tokio::time::timeout(wait_timeout, stream.next()) => match res {
+                Ok(next) => next,
+                Err(_) => {
+                    if subscribed_rooms.is_empty() {
+                        debug!(target: "signaling", peer_id, "challenge deadline expired");
+                        let _ = tx
+                            .send(OutboundMessage::Frame(ServerFrame::Error {
+                                code: "challenge_expired".into(),
+                                message: "signaling challenge expired before subscribe".into(),
+                            }))
+                            .await;
+                    } else {
+                        debug!(target: "signaling", peer_id, "socket lease expired");
+                    }
+                    break;
+                }
             }
         };
         let Some(msg) = next else { break };
@@ -222,14 +306,14 @@ async fn handle_socket(
                     );
                     state.metrics.frame_rejected(RejectReason::TooLarge);
                     let _ = tx
-                        .send(ServerFrame::Error {
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
                             code: "frame_too_large".into(),
                             message: format!(
                                 "frame exceeds {} KiB on the {} lane",
                                 max_frame_bytes(lane) / 1024,
                                 lane.as_str()
                             ),
-                        })
+                        }))
                         .await;
                     continue;
                 }
@@ -237,14 +321,18 @@ async fn handle_socket(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs_f64() * 1000.0)
                     .unwrap_or(0.0);
-                if !buckets.try_take(lane, now_ms) {
+                let admitted = match lane {
+                    RelayLane::Signal => buckets.try_take(lane, now_ms),
+                    RelayLane::Data => buckets.try_take_data_bytes(text.len(), now_ms),
+                };
+                if !admitted {
                     warn!(target: "signaling", peer_id, lane = lane.as_str(), "rate limited");
                     state.metrics.frame_rejected(RejectReason::Rate);
                     let _ = tx
-                        .send(ServerFrame::Error {
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
                             code: "rate_limited".into(),
                             message: "too many frames".into(),
-                        })
+                        }))
                         .await;
                     // Drain the already-buffered burst before closing. Closing
                     // a TCP socket with unread client bytes can produce an RST
@@ -268,10 +356,10 @@ async fn handle_socket(
                         // human-readable string instead.
                         debug!(target: "signaling", peer_id, error = %e, "malformed inbound frame");
                         let _ = tx
-                            .send(ServerFrame::Error {
+                            .send(OutboundMessage::Frame(ServerFrame::Error {
                                 code: "malformed_frame".into(),
                                 message: "frame did not match expected schema".into(),
-                            })
+                            }))
                             .await;
                         continue;
                     }
@@ -287,18 +375,134 @@ async fn handle_socket(
                         upgrade_rendezvous_id: upgrade_rendezvous_id.as_deref(),
                         challenge: &challenge,
                         challenge_expires_at,
+                        disconnect: Some(Arc::clone(&disconnect)),
                     },
                 )
                 .await;
             }
-            Message::Binary(_) => {
-                state.metrics.frame_rejected(RejectReason::Malformed);
-                let _ = tx
-                    .send(ServerFrame::Error {
-                        code: "binary_not_supported".into(),
-                        message: "send frames as JSON text".into(),
-                    })
-                    .await;
+            Message::Binary(raw) => {
+                if !is_binary_relay_frame(&raw) || parse_binary_data_header(&raw).is_none() {
+                    state.metrics.frame_rejected(RejectReason::Malformed);
+                    let _ = tx
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
+                            code: "binary_not_supported".into(),
+                            message: "send frames as JSON text or binary relay data".into(),
+                        }))
+                        .await;
+                    continue;
+                }
+                if raw.len() > BINARY_DATA_MAX_FRAME_BYTES {
+                    state.metrics.frame_rejected(RejectReason::TooLarge);
+                    let _ = tx
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
+                            code: "frame_too_large".into(),
+                            message: format!(
+                                "binary frame exceeds {} bytes on the data lane",
+                                BINARY_DATA_MAX_FRAME_BYTES
+                            ),
+                        }))
+                        .await;
+                    continue;
+                }
+                let now_f = now_ms() as f64;
+                if !buckets.try_take_data_bytes(raw.len(), now_f) {
+                    warn!(target: "signaling", peer_id, lane = "data", "rate limited (binary)");
+                    state.metrics.frame_rejected(RejectReason::Rate);
+                    let _ = tx
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
+                            code: "rate_limited".into(),
+                            message: "too many frames".into(),
+                        }))
+                        .await;
+                    while matches!(
+                        tokio::time::timeout(Duration::from_millis(10), stream.next()).await,
+                        Ok(Some(_))
+                    ) {}
+                    break;
+                }
+                let Some((rendezvous_id, _, _)) = (subscribed_rooms.len() == 1)
+                    .then(|| subscribed_rooms.first())
+                    .flatten()
+                    .cloned()
+                else {
+                    let code = if subscribed_rooms.is_empty() {
+                        "not_subscribed"
+                    } else {
+                        ROOM_MISMATCH_CODE
+                    };
+                    let message = if subscribed_rooms.is_empty() {
+                        "subscribe to the room before relaying"
+                    } else {
+                        ROOM_MISMATCH_MESSAGE
+                    };
+                    state.metrics.frame_rejected(if subscribed_rooms.is_empty() {
+                        RejectReason::NotSubscribed
+                    } else {
+                        RejectReason::RoomMismatch
+                    });
+                    let _ = tx
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
+                            code: code.into(),
+                            message: message.into(),
+                        }))
+                        .await;
+                    continue;
+                };
+                let Some((_, _, others)) = state.registry.others(&rendezvous_id, peer_id) else {
+                    state.metrics.frame_rejected(RejectReason::NotSubscribed);
+                    let _ = tx
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
+                            code: "not_subscribed".into(),
+                            message: "subscribe to the room before relaying".into(),
+                        }))
+                        .await;
+                    continue;
+                };
+                let fanout = others.len() as u64;
+                let payload_bytes = raw.len() as u64;
+                let decision = state.registry.charge_relay(
+                    &rendezvous_id,
+                    payload_bytes.saturating_mul(fanout),
+                    now_f,
+                );
+                if let QuotaDecision::Exceeded { retry_after_ms } = decision {
+                    state.metrics.frame_rejected(RejectReason::Quota);
+                    let _ = tx
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
+                            code: RELAY_QUOTA_EXCEEDED_CODE.into(),
+                            message: relay_quota_message(retry_after_ms),
+                        }))
+                        .await;
+                    continue;
+                }
+                state.metrics.frame_in();
+                for (target_peer_id, sender) in others {
+                    if sender.try_send(OutboundMessage::Binary(raw.clone())).is_err() {
+                        warn!(
+                            target: "signaling",
+                            peer_id = target_peer_id,
+                            rendezvous_id = %rendezvous_id,
+                            "evicting slow signaling consumer"
+                        );
+                        if let Some((evicted_role, evicted_session, remaining)) =
+                            state.registry.evict_slow_peer(&rendezvous_id, target_peer_id)
+                        {
+                            for peer_tx in remaining {
+                                let _ = peer_tx.try_send(OutboundMessage::Frame(
+                                    ServerFrame::PeerLeft {
+                                        rendezvous_id: rendezvous_id.clone(),
+                                        role: evicted_role,
+                                        session_id: evicted_session.clone(),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                state.metrics.frame_relayed(fanout);
+                state
+                    .metrics
+                    .lane_relayed(RelayLane::Data, payload_bytes.saturating_mul(fanout));
             }
             Message::Ping(_) | Message::Pong(_) => {
                 // axum handles WS control frames automatically.
@@ -311,11 +515,11 @@ async fn handle_socket(
     for (rid, role, session_id) in &subscribed_rooms {
         let others = state.registry.leave(rid, peer_id);
         for sender in others {
-            let _ = sender.try_send(ServerFrame::PeerLeft {
+            let _ = sender.try_send(OutboundMessage::Frame(ServerFrame::PeerLeft {
                 rendezvous_id: rid.clone(),
                 role: *role,
                 session_id: session_id.clone(),
-            });
+            }));
         }
     }
     // leave_all is a belt-and-braces sweep for rooms we forgot in
@@ -323,11 +527,11 @@ async fn handle_socket(
     let extra = state.registry.leave_all(peer_id);
     for (rid, role, session_id, others) in extra {
         for sender in others {
-            let _ = sender.try_send(ServerFrame::PeerLeft {
+            let _ = sender.try_send(OutboundMessage::Frame(ServerFrame::PeerLeft {
                 rendezvous_id: rid.clone(),
                 role,
                 session_id: session_id.clone(),
-            });
+            }));
         }
     }
 
@@ -340,13 +544,14 @@ struct AdmissionContext<'a> {
     upgrade_rendezvous_id: Option<&'a str>,
     challenge: &'a str,
     challenge_expires_at: i64,
+    disconnect: Option<Arc<Notify>>,
 }
 
 async fn handle_frame(
     state: &AppState,
     peer_id: u64,
     frame: ClientFrame,
-    tx: &mpsc::Sender<ServerFrame>,
+    tx: &mpsc::Sender<OutboundMessage>,
     subscribed_rooms: &mut Vec<(String, PeerRole, String)>,
     admission: AdmissionContext<'_>,
 ) {
@@ -365,10 +570,10 @@ async fn handle_frame(
                         "subscribe rejected because frame room does not match upgrade room"
                     );
                     let _ = tx
-                        .send(ServerFrame::Error {
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
                             code: ROOM_MISMATCH_CODE.into(),
                             message: ROOM_MISMATCH_MESSAGE.into(),
-                        })
+                        }))
                         .await;
                     return;
                 }
@@ -386,10 +591,10 @@ async fn handle_frame(
                     .is_err()
             {
                 state.metrics.frame_rejected(RejectReason::Malformed);
-                let _ = tx.try_send(ServerFrame::Error {
+                let _ = tx.try_send(OutboundMessage::Frame(ServerFrame::Error {
                     code: "auth_failed".into(),
                     message: "signaling subscription authentication failed".into(),
-                });
+                }));
                 return;
             }
             let handle = PeerHandle {
@@ -399,19 +604,30 @@ async fn handle_frame(
                 proof: proof.as_ref().clone(),
                 joined_at_ms,
                 tx: tx.clone(),
+                disconnect: admission.disconnect,
             };
             let joined = state.registry.join_authenticated(&rendezvous_id, handle);
             subscribed_rooms.push((rendezvous_id.clone(), role, proof.session_id.clone()));
             if let Some(replaced) = joined.replaced {
-                let _ = replaced.try_send(ServerFrame::Error {
+                let _ = replaced.tx.try_send(OutboundMessage::Frame(ServerFrame::Error {
                     code: "session_replaced".into(),
                     message: "a newer authenticated session took over this role".into(),
-                });
+                }));
+                if let Some(notify) = replaced.disconnect {
+                    notify.notify_one();
+                }
+                for other in &joined.others {
+                    let _ = other.try_send(OutboundMessage::Frame(ServerFrame::PeerLeft {
+                        rendezvous_id: rendezvous_id.clone(),
+                        role: replaced.role,
+                        session_id: replaced.session_id.clone(),
+                    }));
+                }
             }
 
             // Tell the joiner who is already in the room.
             let _ = tx
-                .send(ServerFrame::Subscribed {
+                .send(OutboundMessage::Frame(ServerFrame::Subscribed {
                     rendezvous_id: rendezvous_id.clone(),
                     peers: joined
                         .existing
@@ -421,18 +637,18 @@ async fn handle_frame(
                             joined_at_ms: h.joined_at_ms,
                         })
                         .collect(),
-                })
+                }))
                 .await;
 
             // Announce the join to everyone else.
             for other in joined.others {
-                let _ = other.try_send(ServerFrame::PeerJoined {
+                let _ = other.try_send(OutboundMessage::Frame(ServerFrame::PeerJoined {
                     rendezvous_id: rendezvous_id.clone(),
                     peer: PeerSnapshot {
                         proof: proof.as_ref().clone(),
                         joined_at_ms,
                     },
-                });
+                }));
             }
             info!(
                 target: "signaling",
@@ -447,10 +663,10 @@ async fn handle_frame(
                 if !rendezvous_id_matches_upgrade_room(upgrade_room, &rendezvous_id) {
                     state.metrics.frame_rejected(RejectReason::RoomMismatch);
                     let _ = tx
-                        .send(ServerFrame::Error {
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
                             code: ROOM_MISMATCH_CODE.into(),
                             message: ROOM_MISMATCH_MESSAGE.into(),
-                        })
+                        }))
                         .await;
                     return;
                 }
@@ -462,11 +678,11 @@ async fn handle_frame(
             let (_, role, session_id) = subscribed_rooms.remove(idx);
             let others = state.registry.leave(&rendezvous_id, peer_id);
             for sender in others {
-                let _ = sender.try_send(ServerFrame::PeerLeft {
+                let _ = sender.try_send(OutboundMessage::Frame(ServerFrame::PeerLeft {
                     rendezvous_id: rendezvous_id.clone(),
                     role,
                     session_id: session_id.clone(),
-                });
+                }));
             }
         }
         ClientFrame::Relay {
@@ -478,10 +694,10 @@ async fn handle_frame(
                 if !rendezvous_id_matches_upgrade_room(upgrade_room, &rendezvous_id) {
                     state.metrics.frame_rejected(RejectReason::RoomMismatch);
                     let _ = tx
-                        .send(ServerFrame::Error {
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
                             code: ROOM_MISMATCH_CODE.into(),
                             message: ROOM_MISMATCH_MESSAGE.into(),
-                        })
+                        }))
                         .await;
                     return;
                 }
@@ -491,10 +707,10 @@ async fn handle_frame(
             else {
                 state.metrics.frame_rejected(RejectReason::NotSubscribed);
                 let _ = tx
-                    .send(ServerFrame::Error {
+                    .send(OutboundMessage::Frame(ServerFrame::Error {
                         code: "not_subscribed".into(),
                         message: "subscribe to the room before relaying".into(),
-                    })
+                    }))
                     .await;
                 return;
             };
@@ -519,23 +735,23 @@ async fn handle_frame(
                     );
                     state.metrics.frame_rejected(RejectReason::Quota);
                     let _ = tx
-                        .send(ServerFrame::Error {
+                        .send(OutboundMessage::Frame(ServerFrame::Error {
                             code: RELAY_QUOTA_EXCEEDED_CODE.into(),
                             message: relay_quota_message(retry_after_ms),
-                        })
+                        }))
                         .await;
                     return;
                 }
             }
             for (target_peer_id, sender) in others {
                 if sender
-                    .try_send(ServerFrame::Relay {
+                    .try_send(OutboundMessage::Frame(ServerFrame::Relay {
                         rendezvous_id: rendezvous_id.clone(),
                         from_role: sender_role,
                         from_session_id: sender_session_id.clone(),
                         payload: payload.clone(),
                         lane,
-                    })
+                    }))
                     .is_err()
                 {
                     warn!(
@@ -544,9 +760,20 @@ async fn handle_frame(
                         rendezvous_id = %rendezvous_id,
                         "evicting slow signaling consumer"
                     );
-                    state
+                    if let Some((evicted_role, evicted_session, remaining)) = state
                         .registry
-                        .evict_slow_peer(&rendezvous_id, target_peer_id);
+                        .evict_slow_peer(&rendezvous_id, target_peer_id)
+                    {
+                        for peer_tx in remaining {
+                            let _ = peer_tx.try_send(OutboundMessage::Frame(
+                                ServerFrame::PeerLeft {
+                                    rendezvous_id: rendezvous_id.clone(),
+                                    role: evicted_role,
+                                    session_id: evicted_session.clone(),
+                                },
+                            ));
+                        }
+                    }
                 }
             }
             state.metrics.frame_relayed(fanout);
@@ -555,7 +782,7 @@ async fn handle_frame(
                 .lane_relayed(lane, payload_bytes.saturating_mul(fanout));
         }
         ClientFrame::Ping => {
-            let _ = tx.send(ServerFrame::Pong).await;
+            let _ = tx.send(OutboundMessage::Frame(ServerFrame::Pong)).await;
         }
     }
 }
@@ -623,8 +850,13 @@ mod tests {
         headers.insert("x-forwarded-proto", "https".parse().unwrap());
         headers.insert("x-forwarded-host", "brain.example".parse().unwrap());
         assert_eq!(
-            request_origin(&headers).as_deref(),
+            request_origin(&headers, true).as_deref(),
             Some("https://brain.example")
+        );
+        // Untrusted proxy headers must be ignored in favor of Host.
+        assert_eq!(
+            request_origin(&headers, false).as_deref(),
+            Some("http://signaling:7892")
         );
     }
 
@@ -635,12 +867,19 @@ mod tests {
             "x-forwarded-host",
             "brain.example,evil.example".parse().unwrap(),
         );
-        assert_eq!(request_origin(&headers), None);
+        assert_eq!(request_origin(&headers, true), None);
     }
 
     /// Pre-seed a peer already sitting in `room` so its receiver can observe
     /// the fan-out (`PeerJoined` / `PeerLeft` / `Relay`) the handler emits.
-    fn seed_peer(state: &AppState, room: &str, role: PeerRole) -> mpsc::Receiver<ServerFrame> {
+    fn next_frame(rx: &mut mpsc::Receiver<OutboundMessage>) -> Result<ServerFrame, mpsc::error::TryRecvError> {
+        match rx.try_recv()? {
+            OutboundMessage::Frame(frame) => Ok(frame),
+            OutboundMessage::Binary(_) => panic!("expected ServerFrame, got Binary"),
+        }
+    }
+
+    fn seed_peer(state: &AppState, room: &str, role: PeerRole) -> mpsc::Receiver<OutboundMessage> {
         let (tx, rx) = mpsc::channel(PEER_OUTBOUND_BUFFER);
         let peer_id = state.registry.next_peer_id();
         state.registry.join(
@@ -652,6 +891,7 @@ mod tests {
                 proof: proof(role, "challenge"),
                 joined_at_ms: 1,
                 tx,
+                disconnect: None,
             },
         );
         rx
@@ -669,7 +909,6 @@ mod tests {
             URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes())
         };
         let mut descriptor = RoomDescriptor {
-            v: 2,
             room_id: String::new(),
             room_nonce: "AAECAwQFBgcICQoLDA0ODw".into(),
             desktop_signing_key: encode(&desktop),
@@ -688,7 +927,6 @@ mod tests {
         let descriptor = descriptor();
         let ephemeral = SigningKey::from_slice(&[3u8; 32]).unwrap();
         let mut proof = SubscribeProof {
-            v: 2,
             room_id: descriptor.room_id,
             role,
             session_id: format!("session-{}", role.as_str()),
@@ -715,7 +953,7 @@ mod tests {
         state: &AppState,
         peer_id: u64,
         frame: ClientFrame,
-        tx: &mpsc::Sender<ServerFrame>,
+        tx: &mpsc::Sender<OutboundMessage>,
         subscribed_rooms: &mut Vec<(String, PeerRole, String)>,
     ) {
         super::handle_frame(
@@ -728,6 +966,7 @@ mod tests {
                 upgrade_rendezvous_id: None,
                 challenge: "challenge",
                 challenge_expires_at: i64::MAX,
+                disconnect: None,
             },
         )
         .await;
@@ -769,7 +1008,7 @@ mod tests {
         )
         .await;
 
-        match rx.try_recv().expect("subscribed frame") {
+        match next_frame(&mut rx).expect("subscribed frame") {
             ServerFrame::Subscribed {
                 rendezvous_id,
                 peers,
@@ -804,11 +1043,11 @@ mod tests {
         )
         .await;
 
-        match rx.try_recv().expect("subscribed frame") {
+        match next_frame(&mut rx).expect("subscribed frame") {
             ServerFrame::Subscribed { peers, .. } => assert!(peers.is_empty()),
             other => panic!("expected Subscribed, got {other:?}"),
         }
-        match owner.try_recv().expect("replacement notice") {
+        match next_frame(&mut owner).expect("replacement notice") {
             ServerFrame::Error { code, .. } => assert_eq!(code, "session_replaced"),
             other => panic!("expected session_replaced, got {other:?}"),
         }
@@ -833,14 +1072,14 @@ mod tests {
         )
         .await;
 
-        match rx.try_recv().expect("subscribed") {
+        match next_frame(&mut rx).expect("subscribed") {
             ServerFrame::Subscribed { peers, .. } => {
                 assert_eq!(peers.len(), 1);
                 assert_eq!(peers[0].proof.role, PeerRole::Desktop);
             }
             other => panic!("expected Subscribed, got {other:?}"),
         }
-        match other_rx.try_recv().expect("peer joined") {
+        match next_frame(&mut other_rx).expect("peer joined") {
             ServerFrame::PeerJoined { peer, .. } => {
                 assert_eq!(peer.proof.role, PeerRole::Mobile)
             }
@@ -863,7 +1102,7 @@ mod tests {
             &mut rooms,
         )
         .await;
-        let _ = rx.try_recv().expect("first subscribed");
+        let _ = next_frame(&mut rx).expect("first subscribed");
         handle_frame(
             &state,
             peer_id,
@@ -906,7 +1145,7 @@ mod tests {
         )
         .await;
 
-        match other_rx.try_recv().expect("peer left") {
+        match next_frame(&mut other_rx).expect("peer left") {
             ServerFrame::PeerLeft { role, .. } => assert_eq!(role, PeerRole::Mobile),
             other => panic!("expected PeerLeft, got {other:?}"),
         }
@@ -972,7 +1211,7 @@ mod tests {
         )
         .await;
 
-        match other_rx.try_recv().expect("relay") {
+        match next_frame(&mut other_rx).expect("relay") {
             ServerFrame::Relay {
                 from_role, payload, ..
             } => {
@@ -1013,7 +1252,7 @@ mod tests {
             lane,
         };
         handle_frame(&state, peer_id, relay(RelayLane::Data), &tx, &mut rooms).await;
-        assert!(matches!(other_rx.try_recv(), Ok(ServerFrame::Relay { .. })));
+        assert!(matches!(next_frame(&mut other_rx), Ok(ServerFrame::Relay { .. })));
 
         // 6 + 6 > 8: refused, not delivered, and the sender is told why.
         handle_frame(&state, peer_id, relay(RelayLane::Data), &tx, &mut rooms).await;
@@ -1021,7 +1260,7 @@ mod tests {
             other_rx.try_recv().is_err(),
             "over-quota frame must not be delivered"
         );
-        match rx.try_recv().expect("quota error") {
+        match next_frame(&mut rx).expect("quota error") {
             ServerFrame::Error { code, message } => {
                 assert_eq!(code, RELAY_QUOTA_EXCEEDED_CODE);
                 assert!(message.contains("retry_after_ms="));
@@ -1035,7 +1274,7 @@ mod tests {
 
         // Signalling still flows, so the peers can still reach a DataChannel.
         handle_frame(&state, peer_id, relay(RelayLane::Signal), &tx, &mut rooms).await;
-        assert!(matches!(other_rx.try_recv(), Ok(ServerFrame::Relay { .. })));
+        assert!(matches!(next_frame(&mut other_rx), Ok(ServerFrame::Relay { .. })));
     }
 
     #[tokio::test]
@@ -1058,7 +1297,7 @@ mod tests {
         )
         .await;
 
-        match rx.try_recv().expect("error") {
+        match next_frame(&mut rx).expect("error") {
             ServerFrame::Error { code, .. } => assert_eq!(code, "not_subscribed"),
             other => panic!("expected Error, got {other:?}"),
         }
@@ -1080,7 +1319,7 @@ mod tests {
 
         handle_frame(&state, peer_id, ClientFrame::Ping, &tx, &mut rooms).await;
 
-        assert!(matches!(rx.try_recv(), Ok(ServerFrame::Pong)));
+        assert!(matches!(next_frame(&mut rx), Ok(ServerFrame::Pong)));
     }
 
     #[test]

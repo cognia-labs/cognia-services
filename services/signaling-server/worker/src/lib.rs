@@ -48,9 +48,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             response.headers_mut().set(cors_name, cors_value)?;
             Ok(response)
         }
-        // `/v2/signaling` is the pre-rename path, still baked into the endpoint
-        // that already-paired devices dial. Keep serving it.
-        "/signaling" | "/v2/signaling" => route_signaling(req, env).await,
+        "/signaling" => route_signaling(req, env).await,
         _ => Response::error("not found", 404),
     }
 }

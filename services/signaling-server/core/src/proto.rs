@@ -27,7 +27,6 @@ pub enum PeerRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomDescriptor {
-    pub v: u8,
     pub room_id: String,
     pub room_nonce: String,
     pub desktop_signing_key: String,
@@ -41,7 +40,6 @@ pub struct RoomDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeProof {
-    pub v: u8,
     pub room_id: String,
     pub role: PeerRole,
     pub session_id: String,
@@ -58,7 +56,6 @@ pub struct SubscribeProof {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignalingEnvelope {
-    pub v: u8,
     pub room_id: String,
     pub sender_role: PeerRole,
     pub session_id: String,
@@ -256,7 +253,6 @@ mod tests {
     #[test]
     fn subscribe_round_trips() {
         let descriptor = RoomDescriptor {
-            v: 2,
             room_id: "r1".into(),
             room_nonce: "nonce".into(),
             desktop_signing_key: "desktop-key".into(),
@@ -266,8 +262,7 @@ mod tests {
         let frame = ClientFrame::Subscribe {
             descriptor: Box::new(descriptor),
             proof: Box::new(SubscribeProof {
-                v: 2,
-                room_id: "r1".into(),
+                    room_id: "r1".into(),
                 role: PeerRole::Mobile,
                 session_id: "s1".into(),
                 epoch: "e1".into(),
@@ -376,8 +371,7 @@ mod tests {
             rendezvous_id: "r1".into(),
             peer: PeerSnapshot {
                 proof: SubscribeProof {
-                    v: 2,
-                    room_id: "r1".into(),
+                            room_id: "r1".into(),
                     role: PeerRole::Desktop,
                     session_id: "s1".into(),
                     epoch: "e1".into(),

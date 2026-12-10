@@ -7,7 +7,6 @@ export declare const PROTOCOL_VERSION: 2
 export declare const DEFAULT_ROOM_TTL_MS: number
 
 export interface RoomDescriptor {
-  v: 2
   roomId: string
   roomNonce: string
   desktopSigningKey: string
@@ -28,7 +27,6 @@ export interface SyntheticRoom {
 }
 
 export interface UnsignedProof {
-  v: 2
   roomId: string
   role: PeerRole
   sessionId: string

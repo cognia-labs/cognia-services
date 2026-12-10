@@ -35,6 +35,14 @@ pub const DATA_RATE_REFILL_PER_SEC: u32 = 64;
 /// JSON frame); a 20 KiB binary chunk to ~40 KiB. This is also the hard
 /// `max_message_size` on the WS upgrade, so nothing larger ever parses.
 pub const DATA_MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Byte-based data-lane budget so larger binary frames cannot amplify sustained
+/// egress past 2 MiB/s or bursts past 4 MiB even when frame-count stays low.
+pub const DATA_BYTE_RATE_CAPACITY: u32 = 4 * 1024 * 1024;
+pub const DATA_BYTE_RATE_REFILL_PER_SEC: u32 = 2 * 1024 * 1024;
+
+fn default_data_byte_bucket() -> TokenBucket {
+    TokenBucket::new(DATA_BYTE_RATE_CAPACITY, DATA_BYTE_RATE_REFILL_PER_SEC)
+}
 
 /// The soft per-frame cap for a lane, in bytes.
 pub fn max_frame_bytes(lane: RelayLane) -> usize {
@@ -50,6 +58,8 @@ pub fn max_frame_bytes(lane: RelayLane) -> usize {
 pub struct LaneBuckets {
     signal: TokenBucket,
     data: TokenBucket,
+    #[serde(default = "default_data_byte_bucket")]
+    data_bytes: TokenBucket,
 }
 
 impl LaneBuckets {
@@ -57,6 +67,7 @@ impl LaneBuckets {
         Self {
             signal: TokenBucket::new(SIGNAL_RATE_CAPACITY, SIGNAL_RATE_REFILL_PER_SEC),
             data: TokenBucket::new(DATA_RATE_CAPACITY, DATA_RATE_REFILL_PER_SEC),
+            data_bytes: default_data_byte_bucket(),
         }
     }
 
@@ -65,6 +76,21 @@ impl LaneBuckets {
         match lane {
             RelayLane::Signal => self.signal.try_take(now_ms),
             RelayLane::Data => self.data.try_take(now_ms),
+        }
+    }
+
+    /// Consume one data-lane frame token plus `bytes` from the byte-rate bucket.
+    /// Checking both prevents larger binary frames from bypassing bandwidth limits.
+    pub fn try_take_data_bytes(&mut self, bytes: usize, now_ms: f64) -> bool {
+        let cost = (bytes.max(1)) as f64;
+        self.data.refill(now_ms);
+        self.data_bytes.refill(now_ms);
+        if self.data.tokens >= 1.0 && self.data_bytes.tokens >= cost {
+            self.data.tokens -= 1.0;
+            self.data_bytes.tokens -= cost;
+            true
+        } else {
+            false
         }
     }
 }

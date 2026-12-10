@@ -12,7 +12,6 @@
 // bytes, and binary values travel as base64url without padding. Changing it
 // breaks admission on every deployed relay.
 
-export const PROTOCOL_VERSION = 2
 
 /** Default descriptor lifetime used by the integration smoke. */
 export const DEFAULT_ROOM_TTL_MS = 60_000
@@ -89,7 +88,6 @@ export async function identity() {
 /** Canonical descriptor bytes, as `room_descriptor_bytes` in protocol.rs. */
 export function descriptorBytes(descriptor) {
   return encodeFields([
-    descriptor.v,
     descriptor.roomNonce,
     descriptor.desktopSigningKey,
     descriptor.mobileSigningKey,
@@ -113,7 +111,6 @@ export async function createRoom(options = {}) {
   const ttlMs = options.ttlMs ?? DEFAULT_ROOM_TTL_MS
   const [desktop, mobile] = await Promise.all([identity(), identity()])
   const descriptor = {
-    v: PROTOCOL_VERSION,
     roomId: "",
     roomNonce: randomBase64Url(16),
     desktopSigningKey: desktop.publicKey,
@@ -123,7 +120,6 @@ export async function createRoom(options = {}) {
   descriptor.roomId = await deriveRoomId(descriptor)
   return {
     descriptor: {
-      v: descriptor.v,
       roomId: descriptor.roomId,
       roomNonce: descriptor.roomNonce,
       desktopSigningKey: descriptor.desktopSigningKey,
@@ -138,7 +134,6 @@ export async function createRoom(options = {}) {
 /** Canonical proof bytes, as `subscribe_proof_bytes` in protocol.rs. */
 export function proofBytes(proof) {
   return encodeFields([
-    proof.v,
     proof.roomId,
     proof.role,
     proof.sessionId,
@@ -159,7 +154,6 @@ export async function subscribeFrame(room, role, challenge, options = {}) {
     "deriveBits",
   ])
   const proof = {
-    v: PROTOCOL_VERSION,
     roomId: room.descriptor.roomId,
     role,
     sessionId: randomBase64Url(16),

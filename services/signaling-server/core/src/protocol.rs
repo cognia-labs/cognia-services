@@ -13,12 +13,10 @@ use sha2::{Digest, Sha256};
 
 use crate::proto::{PeerRole, RoomDescriptor, SubscribeProof};
 
-pub const PROTOCOL_VERSION: u8 = 2;
 pub const SUBSCRIBE_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmissionError {
-    BadVersion,
     InvalidRoomId,
     InvalidDescriptor,
     ExpiredDescriptor,
@@ -32,7 +30,6 @@ pub enum AdmissionError {
 impl std::fmt::Display for AdmissionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
-            Self::BadVersion => "unsupported signaling protocol version",
             Self::InvalidRoomId => "room descriptor id mismatch",
             Self::InvalidDescriptor => "invalid room descriptor",
             Self::ExpiredDescriptor => "room descriptor expired",
@@ -63,10 +60,8 @@ pub fn encode_fields(fields: &[&[u8]]) -> Vec<u8> {
 }
 
 pub fn room_descriptor_bytes(descriptor: &RoomDescriptor) -> Vec<u8> {
-    let version = descriptor.v.to_string();
     let not_after = descriptor.not_after.to_string();
     encode_fields(&[
-        version.as_bytes(),
         descriptor.room_nonce.as_bytes(),
         descriptor.desktop_signing_key.as_bytes(),
         descriptor.mobile_signing_key.as_bytes(),
@@ -82,9 +77,6 @@ pub fn validate_room_descriptor(
     descriptor: &RoomDescriptor,
     now_ms: i64,
 ) -> Result<(), AdmissionError> {
-    if descriptor.v != PROTOCOL_VERSION {
-        return Err(AdmissionError::BadVersion);
-    }
     decode_canonical(&descriptor.room_nonce)
         .filter(|bytes| bytes.len() == 16)
         .ok_or(AdmissionError::InvalidDescriptor)?;
@@ -100,10 +92,8 @@ pub fn validate_room_descriptor(
 }
 
 pub fn subscribe_proof_bytes(proof: &SubscribeProof) -> Vec<u8> {
-    let version = proof.v.to_string();
     let issued_at = proof.issued_at.to_string();
     encode_fields(&[
-        version.as_bytes(),
         proof.room_id.as_bytes(),
         proof.role.as_str().as_bytes(),
         proof.session_id.as_bytes(),
@@ -164,8 +154,8 @@ fn verify_proof(
     freshness: Freshness<'_>,
 ) -> Result<(), AdmissionError> {
     validate_room_descriptor(descriptor, now_ms)?;
-    if proof.v != PROTOCOL_VERSION || proof.room_id != descriptor.room_id {
-        return Err(AdmissionError::BadVersion);
+    if proof.room_id != descriptor.room_id {
+        return Err(AdmissionError::InvalidRoomId);
     }
     if let Freshness::Admission(expected_challenge) = freshness {
         if proof.challenge != expected_challenge {
@@ -225,7 +215,6 @@ mod tests {
 
     fn descriptor(desktop: &SigningKey, mobile: &SigningKey) -> RoomDescriptor {
         let mut descriptor = RoomDescriptor {
-            v: 2,
             room_id: String::new(),
             room_nonce: "AAECAwQFBgcICQoLDA0ODw".to_string(),
             desktop_signing_key: public_key(desktop),
@@ -255,7 +244,6 @@ mod tests {
     #[test]
     fn room_id_matches_the_typescript_vector() {
         let mut descriptor = RoomDescriptor {
-            v: 2,
             room_id: String::new(),
             room_nonce: "AAECAwQFBgcICQoLDA0ODw".into(),
             desktop_signing_key:
@@ -269,7 +257,7 @@ mod tests {
         descriptor.room_id = derive_room_id(&descriptor);
         assert_eq!(
             descriptor.room_id,
-            "Yqb8u27ftwZjP7sGIEESUSotgIEBjEBkPNAj5hLk_ic"
+            "hjh4rmBoBelomYlenbnlL7pcTCWeQLYbnEymoTa5hek"
         );
         validate_room_descriptor(&descriptor, 1_700_000_000_000).unwrap();
     }
@@ -281,7 +269,6 @@ mod tests {
         let ephemeral = SigningKey::from_slice(&[3u8; 32]).unwrap();
         let descriptor = descriptor(&desktop, &mobile);
         let mut proof = SubscribeProof {
-            v: 2,
             room_id: descriptor.room_id.clone(),
             role: PeerRole::Mobile,
             session_id: "session-1".into(),
@@ -315,7 +302,6 @@ mod tests {
         let descriptor = descriptor(&desktop, &mobile);
         let subscribed_at = 1_700_000_000_000;
         let mut proof = SubscribeProof {
-            v: 2,
             room_id: descriptor.room_id.clone(),
             role: PeerRole::Desktop,
             session_id: "session-1".into(),
