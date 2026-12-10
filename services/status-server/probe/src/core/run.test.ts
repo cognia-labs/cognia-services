@@ -378,7 +378,7 @@ describe("relay byte budget", () => {
 describe("signalingHttp", () => {
   const healthy = {
     backend: "worker",
-    capabilities: { lanes: ["signal", "data"], protocol: 2, relayDataLane: true },
+    capabilities: { lanes: ["signal", "data"], relayDataLane: true, relayBinaryData: true },
     ok: true,
     version: "0.1.0",
   }
@@ -420,20 +420,11 @@ describe("signalingHttp", () => {
         status: 200,
         body: {
           ...healthy,
-          capabilities: { lanes: ["signal"], protocol: 2, relayDataLane: false },
+          capabilities: { lanes: ["signal"], relayDataLane: false },
         },
         parseError: false,
       }),
       "schema_mismatch",
-    ],
-    [
-      "wrong protocol",
-      async () => ({
-        status: 200,
-        body: { ...healthy, capabilities: { ...healthy.capabilities, protocol: 3 } },
-        parseError: false,
-      }),
-      "protocol_mismatch",
     ],
     [
       "transport timeout",

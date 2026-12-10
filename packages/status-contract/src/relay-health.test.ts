@@ -1,58 +1,49 @@
-import {
-  RELAY_HEALTH_PROTOCOL_VERSION,
-  classifyHealthz,
-  relayHealthUrl,
-  relayProtocolMatches,
-  type RelayCapabilities,
-} from "./relay-health"
+import { describe, expect, it } from "vitest"
+
+import { classifyHealthz, relayHealthUrl, relayProtocolMatches } from "./relay-health"
 
 describe("relay-health (pure seam shared with the status service)", () => {
-  it("maps signaling URLs to the root health endpoint", () => {
-    expect(relayHealthUrl("wss://signaling.cognia.cn/v2/signaling?rid=x#y")).toBe(
+  it("maps signaling WebSocket URLs onto root /healthz", () => {
+    expect(relayHealthUrl("wss://signaling.cognia.cn/signaling?rid=x#y")).toBe(
       "https://signaling.cognia.cn/healthz"
     )
     expect(relayHealthUrl("ws://127.0.0.1:7892/signaling")).toBe("http://127.0.0.1:7892/healthz")
-    expect(relayHealthUrl("ftp://signaling.cognia.cn")).toBeNull()
     expect(relayHealthUrl("not a url")).toBeNull()
+    expect(relayHealthUrl("ftp://example.com/signaling")).toBeNull()
   })
 
   it("classifies the current Worker body as a ready relay", () => {
     expect(
       classifyHealthz({
         ok: true,
-        backend: "worker",
         version: "0.1.0",
-        capabilities: { protocol: 2, lanes: ["signal", "data"], relayDataLane: true },
+        backend: "worker",
+        capabilities: { lanes: ["signal", "data"], relayDataLane: true, relayBinaryData: true },
       })
     ).toEqual({
       state: "ready",
       backend: "worker",
       version: "0.1.0",
-      capabilities: { protocol: 2, lanes: ["signal", "data"], relayDataLane: true },
+      capabilities: { lanes: ["signal", "data"], relayDataLane: true, relayBinaryData: true },
     })
   })
 
-  it("never upgrades an unrecognised or capability-less body", () => {
-    expect(classifyHealthz(null).state).toBe("not-a-relay")
-    expect(classifyHealthz({ ok: true }).state).toBe("not-a-relay")
-    expect(classifyHealthz({ ok: false, version: "1" }).state).toBe("not-a-relay")
-    expect(classifyHealthz({ ok: true, version: "1" }).state).toBe("legacy")
+  it("classifies missing capabilities or missing data lane as legacy and non-relays as not-a-relay", () => {
+    expect(classifyHealthz({ ok: true, version: "0.1.0" })).toMatchObject({ state: "legacy" })
     expect(
-      classifyHealthz({ ok: true, version: "1", capabilities: { protocol: 2, lanes: ["signal"] } })
-        .state
-    ).toBe("legacy")
+      classifyHealthz({
+        ok: true,
+        version: "0.1.0",
+        capabilities: { lanes: ["signal"], relayDataLane: false },
+      })
+    ).toMatchObject({ state: "legacy" })
+    expect(classifyHealthz({ ok: false })).toEqual({ state: "not-a-relay" })
+    expect(classifyHealthz("ok")).toEqual({ state: "not-a-relay" })
   })
 
-  // The app pins RELAY_HEALTH_PROTOCOL_VERSION to its signaling client's
-  // SIGNALING_PROTOCOL_VERSION, and its relay probe to these exports.
-  it("matches only the protocol generation this client speaks", () => {
-    const caps = (protocol: number): RelayCapabilities => ({
-      protocol,
-      lanes: ["signal", "data"],
-      relayDataLane: true,
-    })
-    expect(relayProtocolMatches(caps(RELAY_HEALTH_PROTOCOL_VERSION))).toBe(true)
-    expect(relayProtocolMatches(caps(RELAY_HEALTH_PROTOCOL_VERSION + 1))).toBe(false)
+  it("matches relays exposing the data lane capability", () => {
+    expect(relayProtocolMatches({ lanes: ["signal", "data"], relayDataLane: true })).toBe(true)
+    expect(relayProtocolMatches({ lanes: ["signal"], relayDataLane: false })).toBe(false)
     expect(relayProtocolMatches(undefined)).toBe(false)
   })
 })

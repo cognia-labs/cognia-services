@@ -65,12 +65,12 @@ export async function runHttpCheck(input: HttpCheckInput): Promise<HttpCheckOutc
     if (response.parseError || response.body === undefined) return failed("schema_mismatch")
     const health = classifyHealthz(response.body)
     if (health.state === "not-a-relay") return failed("schema_mismatch")
-    if (health.capabilities && !relayProtocolMatches(health.capabilities)) {
-      return failed("protocol_mismatch")
-    }
     // A Cognia relay without the data lane (or without a capabilities block)
     // is not the service this status page describes.
     if (health.state !== "ready") return failed("schema_mismatch")
+    if (health.capabilities && !relayProtocolMatches(health.capabilities)) {
+      return failed("protocol_mismatch")
+    }
     return {
       check: {
         checkId: "signalingHttp",

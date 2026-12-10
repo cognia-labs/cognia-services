@@ -29,7 +29,44 @@ import {
 } from "./types"
 
 /** Descriptor lifetime: the run's deadline plus margin, nothing longer. */
+/** Descriptor lifetime for a single-shot uncached room. */
 const ROOM_TTL_MS = 120_000
+/**
+ * Lifetime of a reused per-profile synthetic probe room (6 h). Reusing one
+ * synthetic room per `(signalingUrl, origin)` inside a warm Worker isolate
+ * avoids minting ~2,304 brand-new Durable Objects per day (and accumulating
+ * orphan SQLite DO metadata) while preserving the 60 s reference cadence and
+ * strict isolation from every user room.
+ */
+export const PROBE_ROOM_CACHE_TTL_MS = 6 * 60 * 60 * 1000
+const PROBE_ROOM_REFRESH_MARGIN_MS = 5 * 60 * 1000
+
+type SyntheticRoom = Awaited<ReturnType<typeof createRoom>>
+const cachedProbeRooms = new Map<string, { room: SyntheticRoom; expiresAt: number }>()
+
+/** Test seam: drop cached synthetic probe rooms between tests. */
+export function resetCachedProbeRooms(): void {
+  cachedProbeRooms.clear()
+}
+
+export async function acquireProbeRoom(
+  signalingUrl: string,
+  origin: string | null,
+  options: { nowMs?: number; reuse?: boolean } = {}
+): Promise<SyntheticRoom> {
+  const nowMs = options.nowMs ?? Date.now()
+  if (options.reuse === false) {
+    return createRoom({ now: nowMs, ttlMs: ROOM_TTL_MS })
+  }
+  const key = `${signalingUrl}|${origin ?? ""}`
+  const existing = cachedProbeRooms.get(key)
+  if (existing && existing.expiresAt - nowMs > PROBE_ROOM_REFRESH_MARGIN_MS) {
+    return existing.room
+  }
+  const room = await createRoom({ now: nowMs, ttlMs: PROBE_ROOM_CACHE_TTL_MS })
+  cachedProbeRooms.set(key, { room, expiresAt: nowMs + PROBE_ROOM_CACHE_TTL_MS })
+  return room
+}
 const PAYLOAD_TAG = "cognia-status-probe"
 
 const encoder = new TextEncoder()
@@ -41,6 +78,8 @@ export interface ProtocolRunInput {
   now: () => number
   signal: AbortSignal
   limits: ProbeLimits
+  /** Reuse the cached synthetic room per `(signalingUrl, origin)`. Defaults to `true`. */
+  reuseRoom?: boolean
 }
 
 export interface ProtocolRunOutcome {
@@ -108,7 +147,7 @@ export async function runProtocolChecks(input: ProtocolRunInput): Promise<Protoc
   })
 
   try {
-    const room = await createRoom({ now: Date.now(), ttlMs: ROOM_TTL_MS })
+    const room = await acquireProbeRoom(input.signalingUrl, input.origin, { nowMs: Date.now(), reuse: input.reuseRoom })
     const roomId = room.descriptor.roomId
     const socketUrl = signalingSocketUrl(input.signalingUrl, roomId)
     if (!socketUrl) throw new Error("signaling URL is not a WebSocket URL")

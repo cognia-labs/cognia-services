@@ -158,7 +158,7 @@ export class FakeRelay implements ProbeTransport {
       parseError: false,
       body: {
         backend: "worker",
-        capabilities: { lanes: ["signal", "data"], protocol: 2, relayDataLane: true },
+        capabilities: { lanes: ["signal", "data"], relayDataLane: true, relayBinaryData: true },
         ok: true,
         version: "0.1.0",
       },

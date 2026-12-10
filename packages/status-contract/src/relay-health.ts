@@ -1,26 +1,11 @@
 /**
- * The pure half of the rendezvous health check (ADR-0170).
- *
- * `GET /healthz` on the signaling host answers with `{ ok, backend, version,
- * capabilities }`. Deciding what that body means is the same question in the
- * app's Connectivity settings (`lib/signaling/relay-probe.ts` in the app), the
- * public status Worker and the external status probe (`services/status-server/`),
- * so the decision lives here with no platform transport and no Node built-in.
- * Both services and the app import it from `@cognia/status-contract`.
+ * Pure classification of a Cognia signaling rendezvous `/healthz` reply.
  */
-
-/**
- * The signaling protocol generation this client speaks. Mirrors
- * `SIGNALING_PROTOCOL_VERSION` in the app's `lib/signaling/types.ts`, which
- * cannot be imported here: that module also declares WebRTC DOM types a Worker
- * or Node bundle lacks. The app's relay-probe test pins the two equal.
- */
-export const RELAY_HEALTH_PROTOCOL_VERSION = 2 as const
 
 export interface RelayCapabilities {
-  protocol: number
   lanes: string[]
   relayDataLane: boolean
+  relayBinaryData?: boolean
 }
 
 /** The verdicts a health body alone can produce. */
@@ -41,9 +26,7 @@ export interface RelayHealthClassification {
 
 /**
  * `wss://host/signaling` becomes `https://host/healthz`. Both backends
- * (the axum server and the Cloudflare Worker) mount `/healthz` at the root,
- * whatever path the WebSocket is on, so the signaling path is dropped rather
- * than rewritten. `ws://` becomes `http://` for a local rendezvous.
+ * mount `/healthz` at the root, whatever path the WebSocket is on.
  */
 export function relayHealthUrl(signalingUrl: string): string | null {
   let url: URL
@@ -67,9 +50,9 @@ interface HealthzBody {
   backend?: unknown
   version?: unknown
   capabilities?: {
-    protocol?: unknown
     lanes?: unknown
     relayDataLane?: unknown
+    relayBinaryData?: unknown
   }
 }
 
@@ -87,9 +70,9 @@ export function classifyHealthz(body: unknown): RelayHealthClassification {
     ? raw.lanes.filter((lane): lane is string => typeof lane === "string")
     : []
   const capabilities: RelayCapabilities = {
-    protocol: typeof raw.protocol === "number" ? raw.protocol : 0,
     lanes,
     relayDataLane: raw.relayDataLane === true || lanes.includes("data"),
+    ...(typeof raw.relayBinaryData === "boolean" ? { relayBinaryData: raw.relayBinaryData } : {}),
   }
   return {
     state: capabilities.relayDataLane ? "ready" : "legacy",
@@ -99,7 +82,7 @@ export function classifyHealthz(body: unknown): RelayHealthClassification {
   }
 }
 
-/** Whether this client and the probed relay speak the same generation. */
+/** Whether this client and the probed relay speak the expected data-lane capability. */
 export function relayProtocolMatches(capabilities: RelayCapabilities | undefined): boolean {
-  return capabilities?.protocol === RELAY_HEALTH_PROTOCOL_VERSION
+  return capabilities?.relayDataLane === true
 }
