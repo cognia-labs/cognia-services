@@ -1,5 +1,5 @@
 {
-  "//": "Account Sync Protocol v1 settings vectors. Frozen: never regenerate to fix a test (see scripts/generate-settings-fixtures.ts).",
+  "//": "Account Sync Protocol settings vectors. Frozen: never regenerate to fix a test (see scripts/generate-settings-fixtures.ts).",
   "fields": {
     "named": [
       {
@@ -43,7 +43,10 @@
         }
       },
       "incoming": {
-        "value.bio": ["new bio", "0000000000050000dev_7ZEWAM8BBBAF70YKNJZCYKARF8"]
+        "value.bio": [
+          "new bio",
+          "0000000000050000dev_7ZEWAM8BBBAF70YKNJZCYKARF8"
+        ]
       },
       "expected": {
         "kind": "write",
@@ -70,7 +73,10 @@
         }
       },
       "incoming": {
-        "value.bio": ["theirs", "0000000000050000dev_7ZEWAM8BBBAF70YKNJZCYKARF8"]
+        "value.bio": [
+          "theirs",
+          "0000000000050000dev_7ZEWAM8BBBAF70YKNJZCYKARF8"
+        ]
       },
       "expected": {
         "kind": "ignore"
@@ -83,7 +89,10 @@
         "displayName": "Ada"
       },
       "incoming": {
-        "value.bio": [null, "0000000000020000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"]
+        "value.bio": [
+          null,
+          "0000000000020000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"
+        ]
       },
       "expected": {
         "kind": "write",
@@ -144,7 +153,10 @@
         }
       },
       "incoming": {
-        "value.bio": ["late", "0000000000030000dev_7ZEWAM8BBBAF70YKNJZCYKARF8"]
+        "value.bio": [
+          "late",
+          "0000000000030000dev_7ZEWAM8BBBAF70YKNJZCYKARF8"
+        ]
       },
       "expected": {
         "kind": "ignore"
@@ -163,7 +175,10 @@
         }
       },
       "incoming": {
-        "value": [null, "0000000000050000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"]
+        "value": [
+          null,
+          "0000000000050000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"
+        ]
       },
       "expected": {
         "kind": "write",
@@ -189,7 +204,10 @@
         }
       },
       "incoming": {
-        "value": [null, "0000000000050000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"]
+        "value": [
+          null,
+          "0000000000050000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"
+        ]
       },
       "expected": {
         "kind": "write",
@@ -211,7 +229,10 @@
         }
       },
       "incoming": {
-        "value.bio": ["newer", "0000000000040000dev_7ZEWAM8BBBAF70YKNJZCYKARF8"]
+        "value.bio": [
+          "newer",
+          "0000000000040000dev_7ZEWAM8BBBAF70YKNJZCYKARF8"
+        ]
       },
       "expected": {
         "kind": "write",
@@ -237,7 +258,10 @@
         }
       },
       "incoming": {
-        "value": ["dark", "0000000000030000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"]
+        "value": [
+          "dark",
+          "0000000000030000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"
+        ]
       },
       "expected": {
         "kind": "write",
@@ -261,7 +285,10 @@
           },
           "0000000000030000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"
         ],
-        "other": [1, "0000000000090000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"]
+        "other": [
+          1,
+          "0000000000090000dev_0EFX1ZYAQCMYW42HRKG4F15V6W"
+        ]
       },
       "expected": {
         "kind": "write",

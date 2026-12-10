@@ -1,5 +1,5 @@
 /**
- * Frozen op-log vectors (fixtures/v1-ops.json). A failure means the op wire
+ * Frozen op-log vectors (fixtures/ops.json). A failure means the op wire
  * format or merge rules changed: ops already in a space would stop decrypting,
  * verifying or merging the same way. Fix the code; never regenerate the file.
  */
@@ -23,12 +23,12 @@ import { padmeLength } from "./padding"
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const OPS: any = JSON.parse(
-  readFileSync(path.join(__dirname, "..", "fixtures", "v1-ops.json"), "utf8")
+  readFileSync(path.join(__dirname, "..", "fixtures", "ops.json"), "utf8")
 )
 const bytes = (hex: string) => Uint8Array.from(Buffer.from(hex, "hex"))
 const hex = (value: Uint8Array) => Buffer.from(value).toString("hex")
 
-describe("protocol v1 op-log fixtures", () => {
+describe("sync protocol op-log fixtures", () => {
   it("encodes clocks so string order is clock order", () => {
     const encoded = OPS.hlc.ordered.map(
       ({ clock, encoded: frozen }: { clock: never; encoded: string }) => {

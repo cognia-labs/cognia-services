@@ -30,20 +30,20 @@ describe("device proof", () => {
         spaceId: SPACE,
         deviceId: DEVICE,
         method: "POST",
-        path: "/v1/registry",
+        path: "/registry",
         bodySha256,
         iat: 1000,
       },
       keys.privateKey
     )
     const parsed = parseDeviceProof(header)
-    const expected = { spaceId: SPACE, method: "post", path: "/v1/registry", bodySha256, now: 2000 }
+    const expected = { spaceId: SPACE, method: "post", path: "/registry", bodySha256, now: 2000 }
     await expect(verifyDeviceProof(parsed, signPub, expected)).resolves.toMatchObject({
       deviceId: DEVICE,
     })
 
     await expect(
-      verifyDeviceProof(parsed, signPub, { ...expected, path: "/v1/space" })
+      verifyDeviceProof(parsed, signPub, { ...expected, path: "/space" })
     ).rejects.toThrow("another request")
     await expect(
       verifyDeviceProof(parsed, signPub, { ...expected, now: 1000 + 121_000 })

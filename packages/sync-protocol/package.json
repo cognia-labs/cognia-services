@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "packageManager": "pnpm@11.18.0",
-  "description": "Account Sync Protocol v1 (ADR-0215): the encoding, ids, registry rules, approval code and device proof that the Cognia client and the sync Worker share. Dependency-free; WebCrypto only.",
+  "description": "Account Sync Protocol (ADR-0215): the encoding, ids, registry rules, approval code and device proof that the Cognia client and the sync Worker share. Dependency-free; WebCrypto only.",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",

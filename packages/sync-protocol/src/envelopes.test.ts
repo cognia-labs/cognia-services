@@ -39,8 +39,8 @@ function envelope(epoch: number, recipient: string, recipientEncPub: string) {
 
 describe("envelope labels and associated data", () => {
   it("labels the HPKE info strings", () => {
-    expect(fromUtf8(EPOCH_ENVELOPE_INFO)).toBe("cognia-sync/v1/epoch-envelope\u0000")
-    expect(fromUtf8(REQUEST_NAME_INFO)).toBe("cognia-sync/v1/request-name\u0000")
+    expect(fromUtf8(EPOCH_ENVELOPE_INFO)).toBe("cognia-sync/epoch-envelope\u0000")
+    expect(fromUtf8(REQUEST_NAME_INFO)).toBe("cognia-sync/request-name\u0000")
   })
 
   it("binds an envelope to space, epoch, recipient and its key", () => {

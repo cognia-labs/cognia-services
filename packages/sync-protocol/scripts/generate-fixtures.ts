@@ -1,5 +1,5 @@
 /**
- * Writes fixtures/v1.json: frozen Account Sync Protocol v1 vectors. They pin
+ * Writes fixtures/protocol.json: frozen Account Sync Protocol vectors. They pin
  * the wire format: hashes, labels, codes and signed chains already stored on
  * a sync server must keep verifying after any refactor. `src/fixtures.test.ts`
  * checks the current code against them.
@@ -25,7 +25,7 @@ import { listActiveDevices } from "../src/registry/validate-append"
 import { sasCode, sasCommit, transcriptHash, type SasTranscript } from "../src/sas"
 import { ChainBuilder, makeDevice, makeRecovery } from "../src/testing/chain"
 
-const OUT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "v1.json")
+const OUT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "protocol.json")
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex")
 const counting = (length: number, start = 0) =>
   Uint8Array.from({ length }, (_, i) => (start + i) & 0xff)
@@ -105,14 +105,14 @@ async function main() {
     signPub: proofDevice.signPub,
     body: '{"hello":"sync"}',
     bodySha256: await bodyDigest(body),
-    request: { spaceId, method: "POST", path: "/v1/registry?after=3", now: iat + 30_000 },
+    request: { spaceId, method: "POST", path: "/registry?after=3", now: iat + 30_000 },
     header: await createDeviceProof(
       {
         v: 1,
         spaceId,
         deviceId: proofDevice.deviceId,
         method: "POST",
-        path: "/v1/registry?after=3",
+        path: "/registry?after=3",
         bodySha256: await bodyDigest(body),
         iat,
       },
@@ -195,7 +195,7 @@ async function main() {
   }
 
   const fixtures = {
-    "//": "Account Sync Protocol v1 vectors. Frozen: never regenerate to fix a test (see scripts/generate-fixtures.ts).",
+    "//": "Account Sync Protocol vectors. Frozen: never regenerate to fix a test (see scripts/generate-fixtures.ts).",
     crockford,
     spaceIds,
     sas,

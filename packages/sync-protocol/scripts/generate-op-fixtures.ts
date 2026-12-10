@@ -1,5 +1,5 @@
 /**
- * Writes fixtures/v1-ops.json: frozen vectors for the op log (protocol §7–9,
+ * Writes fixtures/ops.json: frozen vectors for the op log (protocol §7–9,
  * ADR-0215 phase 3): clock encoding and order, padding buckets, the canonical
  * field encoding, one sealed and signed op, and merge outcomes.
  *
@@ -32,7 +32,7 @@ import {
 import { padmeLength } from "../src/padding"
 import { makeDevice } from "../src/testing/chain"
 
-const OUT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "v1-ops.json")
+const OUT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "ops.json")
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex")
 
 async function main() {
@@ -136,7 +136,7 @@ async function main() {
   }
 
   const fixtures = {
-    "//": "Account Sync Protocol v1 op-log vectors. Frozen: never regenerate to fix a test (see scripts/generate-op-fixtures.ts).",
+    "//": "Account Sync Protocol op-log vectors. Frozen: never regenerate to fix a test (see scripts/generate-op-fixtures.ts).",
     hlc,
     padding,
     canonical,

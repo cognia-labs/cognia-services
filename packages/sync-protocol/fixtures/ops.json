@@ -1,0 +1,393 @@
+{
+  "//": "Account Sync Protocol op-log vectors. Frozen: never regenerate to fix a test (see scripts/generate-op-fixtures.ts).",
+  "hlc": {
+    "ordered": [
+      {
+        "clock": {
+          "ms": 0,
+          "c": 0,
+          "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        },
+        "encoded": "0000000000000000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+      },
+      {
+        "clock": {
+          "ms": 1,
+          "c": 0,
+          "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        },
+        "encoded": "0000000000010000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+      },
+      {
+        "clock": {
+          "ms": 1,
+          "c": 1,
+          "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        },
+        "encoded": "0000000000010001dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+      },
+      {
+        "clock": {
+          "ms": 1,
+          "c": 1,
+          "deviceId": "dev_YGPS97SS5X62ABG7G3GBKP8W2G"
+        },
+        "encoded": "0000000000010001dev_YGPS97SS5X62ABG7G3GBKP8W2G"
+      },
+      {
+        "clock": {
+          "ms": 255,
+          "c": 65535,
+          "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        },
+        "encoded": "0000000000ffffffdev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+      },
+      {
+        "clock": {
+          "ms": 281474976710655,
+          "c": 0,
+          "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        },
+        "encoded": "ffffffffffff0000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+      }
+    ],
+    "send": [
+      {
+        "last": null,
+        "now": 500,
+        "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+        "expected": {
+          "ms": 500,
+          "c": 0,
+          "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        }
+      },
+      {
+        "last": {
+          "ms": 500,
+          "c": 0
+        },
+        "now": 500,
+        "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+        "expected": {
+          "ms": 500,
+          "c": 1,
+          "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        }
+      },
+      {
+        "last": {
+          "ms": 2000,
+          "c": 65535
+        },
+        "now": 500,
+        "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+        "expected": {
+          "ms": 2001,
+          "c": 0,
+          "deviceId": "dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        }
+      }
+    ],
+    "receive": [
+      {
+        "local": {
+          "ms": 100,
+          "c": 0
+        },
+        "remote": {
+          "ms": 200,
+          "c": 3
+        },
+        "now": 150,
+        "expected": {
+          "ms": 200,
+          "c": 3
+        }
+      },
+      {
+        "local": {
+          "ms": 300,
+          "c": 0
+        },
+        "remote": {
+          "ms": 200,
+          "c": 3
+        },
+        "now": 150,
+        "expected": {
+          "ms": 300,
+          "c": 0
+        }
+      },
+      {
+        "local": {
+          "ms": 1000,
+          "c": 1
+        },
+        "remote": {
+          "ms": 301001,
+          "c": 0
+        },
+        "now": 1000,
+        "expected": {
+          "ms": 1000,
+          "c": 1
+        }
+      }
+    ]
+  },
+  "padding": [
+    {
+      "length": 0,
+      "bucket": 0
+    },
+    {
+      "length": 1,
+      "bucket": 1
+    },
+    {
+      "length": 2,
+      "bucket": 2
+    },
+    {
+      "length": 9,
+      "bucket": 10
+    },
+    {
+      "length": 100,
+      "bucket": 104
+    },
+    {
+      "length": 1000,
+      "bucket": 1024
+    },
+    {
+      "length": 1025,
+      "bucket": 1088
+    },
+    {
+      "length": 65537,
+      "bucket": 67584
+    },
+    {
+      "length": 1000000,
+      "bucket": 1015808
+    }
+  ],
+  "canonical": {
+    "values": [
+      "sessions",
+      42,
+      ""
+    ],
+    "hex": "0000000873657373696f6e7300000002343200000000"
+  },
+  "sealed": {
+    "spaceId": "sssssssssssssssssssssssssssssssssssssssssss",
+    "epochKey": "87de7acf314c610d08c2b92de2e70cdf8c0be166c6a1c4f49542134b0583559c",
+    "opKey": "beb9aa896cbba0faeee6d5a37da5c0fdf26f5a9848a0ea7b2cf167ef0cfe2ba9",
+    "signPub": "BKW5-ThIZVazzWbVTBHgI-HRHyukFzm42CX-hgra_LRpOQJv0Hlpkd8S-6e9qTSs54aVWvPH7lMFODLEEejBnxg",
+    "payload": {
+      "t": "sessions",
+      "id": "ses_01",
+      "k": "upsert",
+      "f": {
+        "title": [
+          "Plan the trip",
+          "01a0c4506c000002dev_4J3TRT3RZTNGY3TWY6YR6Y7NWM"
+        ],
+        "pinned": [
+          true,
+          "01a0c4506c000002dev_4J3TRT3RZTNGY3TWY6YR6Y7NWM"
+        ]
+      }
+    },
+    "aad": "636f676e69612d73796e632f6f70000000002b737373737373737373737373737373737373737373737373737373737373737373737373737373737373730000000163000000013100000001330000001e6465765f344a3354525433525a544e4759335457593659523659374e574d0000000137",
+    "signingBytes": "636f676e69612d73796e632f6f702d736967000000002b737373737373737373737373737373737373737373737373737373737373737373737373737373737373730000001e6465765f344a3354525433525a544e4759335457593659523659374e574d00000001370000000d3137393030303030303030303000000001320000000133000000013100000001630000001048565a424a74544e726d793731796e46000001164c4f6c6e56456675393235466636534638314d594b42392d3639616871444f44696e6744626d58517177346841616b4e6f4d6f4b316342355f4a4e6c4e746953346c4742364e317a637577526f4230304c72357077444a4944343034587a382d5f706a7843484f6745316b4b38613365785167714a686b55534d662d306b3550496666763149746d496e484f4254586537544a31465452326f75653147626766476367726b44364863496856365261513661763832434b59314161614755726670436b524b776e706548332d4b55674447412d304a7738644a7749505269586f6174486d6f736d53426570646a41314b4c323667526e5377724b3862514847736561305473724138515f6177594371486266755a3667",
+    "op": {
+      "deviceId": "dev_4J3TRT3RZTNGY3TWY6YR6Y7NWM",
+      "deviceSeq": 7,
+      "hlc": {
+        "ms": 1790000000000,
+        "c": 2
+      },
+      "epoch": 3,
+      "schemaVer": 1,
+      "cls": "c",
+      "nonce": "HVZBJtTNrmy71ynF",
+      "ct": "LOlnVEfu925Ff6SF81MYKB9-69ahqDODingDbmXQqw4hAakNoMoK1cB5_JNlNtiS4lGB6N1zcuwRoB00Lr5pwDJID404Xz8-_pjxCHOgE1kK8a3exQgqJhkUSMf-0k5PIffv1ItmInHOBTXe7TJ1FTR2oue1GbgfGcgrkD6HcIhV6RaQ6av82CKY1AaaGUrfpCkRKwnpeH3-KUgDGA-0Jw8dJwIPRiXoatHmosmSBepdjA1KL26gRnSwrK8bQHGsea0TsrA8Q_awYCqHbfuZ6g",
+      "sig": "UBubJpNFmUWOAji3uMic1tzNhsS7TKETQytdNjDf1_2dHOLiaxmmc4P4PEn7J_NEcowQVR8Eu_rNmUb2HP_Iqg"
+    }
+  },
+  "merge": {
+    "upserts": [
+      {
+        "exists": false,
+        "incoming": {
+          "a": [
+            1,
+            "0000000000010000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          ]
+        },
+        "expected": {
+          "kind": "write",
+          "fields": {
+            "a": 1
+          },
+          "created": true,
+          "clocks": {
+            "fields": {
+              "a": "0000000000010000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+            }
+          }
+        }
+      },
+      {
+        "exists": true,
+        "clocks": {
+          "fields": {
+            "a": "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          }
+        },
+        "incoming": {
+          "a": [
+            2,
+            "0000000000040000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          ],
+          "b": [
+            3,
+            "0000000000060000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          ]
+        },
+        "expected": {
+          "kind": "write",
+          "fields": {
+            "b": 3
+          },
+          "created": false,
+          "clocks": {
+            "fields": {
+              "a": "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+              "b": "0000000000060000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+            }
+          }
+        }
+      },
+      {
+        "exists": true,
+        "clocks": {
+          "fields": {
+            "a": "0000000000050000dev_YGPS97SS5X62ABG7G3GBKP8W2G"
+          }
+        },
+        "incoming": {
+          "a": [
+            2,
+            "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          ]
+        },
+        "expected": {
+          "kind": "ignore"
+        }
+      },
+      {
+        "exists": false,
+        "clocks": {
+          "fields": {},
+          "tombstone": "00000000000a0000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        },
+        "incoming": {
+          "a": [
+            1,
+            "0000000000090000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          ]
+        },
+        "expected": {
+          "kind": "ignore"
+        }
+      },
+      {
+        "exists": false,
+        "clocks": {
+          "fields": {},
+          "tombstone": "00000000000a0000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        },
+        "incoming": {
+          "a": [
+            1,
+            "0000000000030000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          ],
+          "b": [
+            2,
+            "00000000000b0000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          ]
+        },
+        "expected": {
+          "kind": "write",
+          "fields": {
+            "a": 1,
+            "b": 2
+          },
+          "created": true,
+          "clocks": {
+            "fields": {
+              "a": "0000000000030000dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+              "b": "00000000000b0000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+            },
+            "tombstone": "00000000000a0000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          }
+        }
+      }
+    ],
+    "deletes": [
+      {
+        "exists": true,
+        "clocks": {
+          "fields": {
+            "a": "0000000000010000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          }
+        },
+        "at": "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+        "expected": {
+          "kind": "delete",
+          "clocks": {
+            "fields": {},
+            "tombstone": "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          }
+        }
+      },
+      {
+        "exists": true,
+        "clocks": {
+          "fields": {
+            "a": "0000000000010000dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+            "b": "0000000000090000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          }
+        },
+        "at": "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+        "expected": {
+          "kind": "survive",
+          "clocks": {
+            "fields": {
+              "a": "0000000000010000dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+              "b": "0000000000090000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+            },
+            "tombstone": "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+          }
+        }
+      },
+      {
+        "exists": false,
+        "clocks": {
+          "fields": {},
+          "tombstone": "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR"
+        },
+        "at": "0000000000050000dev_C3JTQFKYF17YT5RSYHQCPZRCWR",
+        "expected": {
+          "kind": "ignore"
+        }
+      }
+    ]
+  }
+}

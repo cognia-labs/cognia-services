@@ -1,5 +1,5 @@
 /**
- * Writes fixtures/v1-settings.json: frozen vectors for settings virtual rows
+ * Writes fixtures/settings.json: frozen vectors for settings virtual rows
  * merged by property (protocol §7.2, §9): the field names and the merge
  * outcomes, including whole values from a device on an older schema.
  *
@@ -24,7 +24,7 @@ const OUT = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
   "fixtures",
-  "v1-settings.json"
+  "settings.json"
 )
 
 // Fixed ids, so the file only changes when the encoding does.
@@ -113,7 +113,7 @@ function main() {
   }))
 
   const fixtures = {
-    "//": "Account Sync Protocol v1 settings vectors. Frozen: never regenerate to fix a test (see scripts/generate-settings-fixtures.ts).",
+    "//": "Account Sync Protocol settings vectors. Frozen: never regenerate to fix a test (see scripts/generate-settings-fixtures.ts).",
     fields,
     merge,
   }

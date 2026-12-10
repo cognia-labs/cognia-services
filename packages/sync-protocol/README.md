@@ -1,4 +1,4 @@
-# @cognia/sync-protocol — account sync protocol v1
+# @cognia/sync-protocol — account sync protocol
 
 What the Cognia client and the sync Worker must agree on byte for byte
 (ADR-0215,
@@ -29,7 +29,7 @@ Import from the root, which re-exports every module below except
 | Module                     | What it holds                                                                                                                  |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `bytes`                    | UTF-8, concatenation and base64url helpers shared by every module.                                                             |
-| `labels`                   | `PROTOCOL_VERSION`, the `cognia-sync/v1/<label>` domain separation for every hash, signature and HKDF `info`.                  |
+| `labels`                   | `PROTOCOL_VERSION`, the `cognia-sync/<label>` domain separation for every hash, signature and HKDF `info`.                  |
 | `jcs`                      | RFC 8785 canonical JSON, the encoding of everything the protocol hashes or signs.                                              |
 | `crypto`                   | The WebCrypto calls both sides need: SHA-256, HMAC, HKDF, AES-256-GCM, ECDSA P-256 over raw public points.                     |
 | `crockford`                | Crockford base32 and the recovery key's display form, read back forgivingly.                                                   |
@@ -83,9 +83,9 @@ the vectors are reproducible and reviewable, not to be rerun.
 
 | Script                                  | Command                           | Writes                      |
 | --------------------------------------- | --------------------------------- | --------------------------- |
-| `scripts/generate-fixtures.ts`          | `pnpm fixtures:generate`          | `fixtures/v1.json`          |
-| `scripts/generate-op-fixtures.ts`       | `pnpm fixtures:generate:ops`      | `fixtures/v1-ops.json`      |
-| `scripts/generate-settings-fixtures.ts` | `pnpm fixtures:generate:settings` | `fixtures/v1-settings.json` |
+| `scripts/generate-fixtures.ts`          | `pnpm fixtures:generate`          | `fixtures/protocol.json`          |
+| `scripts/generate-op-fixtures.ts`       | `pnpm fixtures:generate:ops`      | `fixtures/ops.json`      |
+| `scripts/generate-settings-fixtures.ts` | `pnpm fixtures:generate:settings` | `fixtures/settings.json` |
 
 The op vectors live in their own file so adding them did not regenerate the
 registry vectors. A new protocol version gets a new file.
