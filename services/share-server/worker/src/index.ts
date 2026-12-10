@@ -339,6 +339,11 @@ function orgIndexKey(orgId: string, code: string): string {
 
 type LifecycleEnv = Env & { lifecycleStorage: DurableObjectStorage }
 
+interface RetainedBlobOwner {
+  ownerToken?: string
+  orgId?: string
+}
+
 interface PendingCleanup {
   code: string
   orgId?: string
@@ -348,6 +353,8 @@ interface PendingCleanup {
    * fetching files; every other ending (revoke, expiry) purges them at once.
    */
   retainBlobsUntil?: number
+  /** Ownership metadata retained while blobs outlive the last view so explicit revoke can still authorize and purge them (#9). */
+  retainOwner?: RetainedBlobOwner
 }
 
 async function stageCleanup(env: LifecycleEnv, cleanup: PendingCleanup): Promise<void> {
@@ -362,30 +369,39 @@ async function deleteShare(
   env: LifecycleEnv,
   code: string,
   orgId?: string,
-  retainBlobsUntil?: number
+  retainBlobsUntil?: number,
+  retainOwner?: RetainedBlobOwner
 ): Promise<void> {
   const cleanup: PendingCleanup = {
     code,
     ...(orgId !== undefined ? { orgId } : {}),
     ...(retainBlobsUntil !== undefined ? { retainBlobsUntil } : {}),
+    ...(retainOwner !== undefined ? { retainOwner } : {}),
   }
   await stageCleanup(env, cleanup)
   await cleanupShare(env, cleanup)
 }
 
+async function hasStoredBlobs(env: LifecycleEnv): Promise<boolean> {
+  const records = await env.lifecycleStorage.list({ prefix: BLOB_KEY_PREFIX, limit: 1 })
+  return records.size > 0
+}
+
 async function cleanupShare(env: LifecycleEnv, cleanup: PendingCleanup): Promise<void> {
-  const { code, orgId, retainBlobsUntil } = cleanup
+  const { code, orgId, retainBlobsUntil, retainOwner } = cleanup
   await Promise.all([
     env.SHARE_BUCKET.delete(`share/${code}`),
     env.SHARE_KV.delete(`meta:${code}`),
     orgId ? env.SHARE_KV.delete(orgIndexKey(orgId, code)) : Promise.resolve(),
   ])
-  const retain = retainBlobsUntil !== undefined && retainBlobsUntil > Date.now()
+  const retain =
+    retainBlobsUntil !== undefined && retainBlobsUntil > Date.now() && (await hasStoredBlobs(env))
   if (!retain) await purgeBlobs(env, code)
   await env.lifecycleStorage.transaction(async (tx) => {
     await tx.delete("cleanup")
     if (retain) {
       await tx.put("blobRetainUntil", retainBlobsUntil)
+      await tx.put("blobOwner", retainOwner ?? {})
       await tx.put("code", code)
       await tx.setAlarm(retainBlobsUntil)
     } else {
@@ -406,7 +422,7 @@ async function purgeBlobs(env: LifecycleEnv, code: string): Promise<void> {
   } while (cursor)
   const records = await env.lifecycleStorage.list({ prefix: BLOB_KEY_PREFIX })
   await env.lifecycleStorage.transaction(async (tx) => {
-    await tx.delete([...records.keys(), "blobBytes", "blobRetainUntil"])
+    await tx.delete([...records.keys(), "blobBytes", "blobRetainUntil", "blobOwner"])
   })
 }
 
@@ -535,8 +551,13 @@ async function handleRead(env: LifecycleEnv, code: string): Promise<Response> {
   const ticketExpiresAt = ticketExpiry(now, meta.expiresAt)
   if (meta.maxViews !== undefined && nextCount >= meta.maxViews) {
     // ADR-0222: the last view's ticket may still be fetching files, so the
-    // blobs outlive the envelope until that ticket lapses.
-    await deleteShare(env, code, meta.orgId, ticketExpiresAt)
+    // blobs outlive the envelope until that ticket lapses — while retaining
+    // ownership metadata so an explicit revoke still purges them immediately.
+    const retainOwner: RetainedBlobOwner = {
+      ...(meta.ownerToken !== undefined ? { ownerToken: meta.ownerToken } : {}),
+      ...(meta.orgId !== undefined ? { orgId: meta.orgId } : {}),
+    }
+    await deleteShare(env, code, meta.orgId, ticketExpiresAt, retainOwner)
   } else {
     // Counter-only writes retain the existing expiry alarm and org index.
     await env.lifecycleStorage.put("meta", { ...meta, viewCount: nextCount })
@@ -637,9 +658,31 @@ async function handleRenew(request: Request, env: LifecycleEnv, code: string): P
 
 async function handleDelete(request: Request, env: LifecycleEnv, code: string): Promise<Response> {
   const meta = await readMeta(env, code)
-  // Already gone (expired / burned / never existed) → idempotent success
-  // without leaking existence or requiring a credential.
-  if (!meta) return new Response(null, { status: 204, headers: CORS_HEADERS })
+  if (!meta) {
+    // A share that ended by its last view may still retain file blobs until
+    // the read ticket lapses. An explicit owner/org revoke must purge them
+    // immediately so outstanding tickets can no longer download new chunks (#9).
+    const retainUntil = await env.lifecycleStorage.get<number>("blobRetainUntil")
+    if (retainUntil !== undefined) {
+      if (Date.now() >= retainUntil) {
+        await purgeBlobs(env, code)
+        return new Response(null, { status: 204, headers: CORS_HEADERS })
+      }
+      const blobOwner = await env.lifecycleStorage.get<RetainedBlobOwner>("blobOwner")
+      const ownerMeta = {
+        ownerToken: blobOwner?.ownerToken,
+        orgId: blobOwner?.orgId,
+      } as ShareMeta
+      if (!(await isShareOwner(request, ownerMeta, env))) {
+        return json({ error: "unauthorized" }, 401)
+      }
+      await deleteShare(env, code, blobOwner?.orgId)
+      return new Response(null, { status: 204, headers: CORS_HEADERS })
+    }
+    // Already gone (expired / burned / never existed) → idempotent success
+    // without leaking existence or requiring a credential.
+    return new Response(null, { status: 204, headers: CORS_HEADERS })
+  }
   if (unavailable(meta)) {
     await deleteShare(env, code, meta.orgId)
     return new Response(null, { status: 204, headers: CORS_HEADERS })
@@ -694,9 +737,18 @@ async function handleDeleteOrgShare(
   if (caller?.orgId !== orgId) return json({ error: "unauthorized" }, 401)
 
   const meta = await readMeta(env, code)
+  if (!meta) {
+    const retainUntil = await env.lifecycleStorage.get<number>("blobRetainUntil")
+    const blobOwner = await env.lifecycleStorage.get<RetainedBlobOwner>("blobOwner")
+    if (retainUntil !== undefined && Date.now() < retainUntil && blobOwner?.orgId === orgId) {
+      await deleteShare(env, code, orgId)
+      return json({ ok: true })
+    }
+    return json({ error: "not found" }, 404)
+  }
   // A code in another org answers exactly like a code that never existed:
   // anything else is an oracle for which codes are real.
-  if (!meta || meta.orgId !== orgId) return json({ error: "not found" }, 404)
+  if (meta.orgId !== orgId) return json({ error: "not found" }, 404)
   await deleteShare(env, code, orgId)
   return json({ ok: true })
 }

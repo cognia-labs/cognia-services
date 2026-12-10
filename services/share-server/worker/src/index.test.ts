@@ -937,4 +937,34 @@ describe("ADR-0222 file blobs", () => {
     expect(get.status).toBe(503)
     expect(await get.json()).toEqual({ error: "file sharing is not configured" })
   })
+
+  it("revoking after the last view immediately invalidates retained attachment downloads (#9)", async () => {
+    const { code, ownerToken } = await create({ burnAfterRead: true })
+    const chunk0 = new Uint8Array(FULL).fill(1)
+    const chunk1 = new Uint8Array(40).fill(2)
+    expect((await putChunk(code, ownerToken, "0", chunk0)).status).toBe(204)
+    expect((await putChunk(code, ownerToken, "1", chunk1)).status).toBe(204)
+    expect((await commit(code, ownerToken, { chunkCount: 2, totalBytes: FULL + 40 })).status).toBe(
+      200
+    )
+
+    // Final view consumes the envelope and issues a read ticket; chunk 0 downloads.
+    const { ticket } = await readTicket(code)
+    expect((await getChunk(code, "0", ticket)).status).toBe(200)
+
+    // Stranger cannot revoke retained blobs.
+    expect(
+      (await run(req(`/v1/share/${code}`, { method: "DELETE", headers: { "X-Owner-Token": "wrong" } })))
+        .status
+    ).toBe(401)
+
+    // Owner explicit revoke returns 204 and purges retained blobs immediately.
+    expect(
+      (await run(req(`/v1/share/${code}`, { method: "DELETE", headers: { "X-Owner-Token": ownerToken } })))
+        .status
+    ).toBe(204)
+
+    // Last reader's still-unexpired ticket can no longer fetch remaining chunks.
+    expect((await getChunk(code, "1", ticket)).status).toBe(404)
+  })
 })

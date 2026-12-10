@@ -183,7 +183,14 @@ impl Store {
                      bytes   INTEGER NOT NULL,
                      PRIMARY KEY (code, blob_id, idx)
                  );
-                 CREATE INDEX IF NOT EXISTS idx_share_blobs_retain ON share_blobs(retain_until);",
+                 CREATE TABLE IF NOT EXISTS share_blob_retention (
+                     code         TEXT PRIMARY KEY,
+                     retain_until INTEGER NOT NULL,
+                     owner_token  TEXT,
+                     org_id       TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_share_blobs_retain ON share_blobs(retain_until);
+                 CREATE INDEX IF NOT EXISTS idx_share_blob_retention_until ON share_blob_retention(retain_until);",
             )
             .context("create blob schema")?;
         }
@@ -277,7 +284,7 @@ impl Store {
 
         let row = tx
             .query_row(
-                "SELECT envelope, created_at, expires_at, max_views, burn_after_read, view_count, revoked, owner_token
+                "SELECT envelope, created_at, expires_at, max_views, burn_after_read, view_count, revoked, owner_token, org_id
                  FROM shares WHERE code = ?1",
                 [code],
                 |r| {
@@ -290,7 +297,7 @@ impl Store {
                         view_count: r.get::<_, i64>(5)? as u64,
                         revoked: r.get::<_, i64>(6)? != 0,
                         owner_token: r.get(7)?,
-                        org_id: None,
+                        org_id: r.get(8)?,
                         creator_user_id: None,
                     };
                     Ok((envelope, meta))
@@ -308,15 +315,29 @@ impl Store {
         let outcome = match evaluate_read(&meta, now_ms) {
             ReadDecision::NotFound => {
                 tx.execute("DELETE FROM shares WHERE code = ?1", [code])?;
+                tx.execute("DELETE FROM share_blob_retention WHERE code = ?1", [code])?;
                 purge = delete_blob_rows(&tx, code)?;
                 ReadOutcome::NotFound
             }
             ReadDecision::ServeAndDestroy => {
                 tx.execute("DELETE FROM shares WHERE code = ?1", [code])?;
-                tx.execute(
+                let retained = tx.execute(
                     "UPDATE share_blobs SET retain_until = ?2 WHERE code = ?1",
                     params![code, ticket_expires_at],
                 )?;
+                if retained > 0 {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO share_blob_retention
+                            (code, retain_until, owner_token, org_id)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            code,
+                            ticket_expires_at,
+                            meta.owner_token.as_deref(),
+                            meta.org_id.as_deref(),
+                        ],
+                    )?;
+                }
                 ReadOutcome::Served {
                     envelope,
                     ticket_expires_at,
@@ -475,6 +496,50 @@ impl Store {
         Ok(actual)
     }
 
+    /// Ownership metadata for blobs retained after a share's last view so an
+    /// explicit revoke can still authorize the caller and purge remaining blobs (#9).
+    pub fn retained_blob_owner(
+        &self,
+        code: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<ShareMeta>> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(i64, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT retain_until, owner_token, org_id
+                 FROM share_blob_retention WHERE code = ?1",
+                [code],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((retain_until, owner_token, org_id)) = row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if retain_until <= now_ms {
+            tx.execute("DELETE FROM share_blob_retention WHERE code = ?1", [code])?;
+            let purge = delete_blob_rows(&tx, code)?;
+            tx.commit()?;
+            if purge {
+                self.purge_files(code);
+            }
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some(ShareMeta {
+            created_at: 0,
+            expires_at: Some(retain_until),
+            max_views: None,
+            burn_after_read: false,
+            view_count: 0,
+            revoked: false,
+            owner_token,
+            org_id,
+            creator_user_id: None,
+        }))
+    }
+
     /// Hard-delete a share (owner revoke). Idempotent — deleting an absent code
     /// is a no-op.
     ///
@@ -484,6 +549,7 @@ impl Store {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM shares WHERE code = ?1", [code])?;
+        tx.execute("DELETE FROM share_blob_retention WHERE code = ?1", [code])?;
         let purge = delete_blob_rows(&tx, code)?;
         tx.commit()?;
         if purge {
@@ -529,12 +595,29 @@ impl Store {
     /// a code in somebody else's org exactly as for a code that never existed
     /// — otherwise the response is an oracle for which codes are real.
     pub fn delete_in_org(&self, org_id: &str, code: &str) -> anyhow::Result<bool> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.delete_in_org_at(org_id, code, now_ms)
+    }
+
+    pub fn delete_in_org_at(&self, org_id: &str, code: &str, now_ms: i64) -> anyhow::Result<bool> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deleted = tx.execute(
+        let deleted_share = tx.execute(
             "DELETE FROM shares WHERE code = ?1 AND org_id = ?2",
             params![code, org_id],
         )?;
+        let deleted_retained = tx.execute(
+            "DELETE FROM share_blob_retention
+             WHERE code = ?1 AND org_id = ?2 AND retain_until > ?3",
+            params![code, org_id, now_ms],
+        )?;
+        let deleted = deleted_share + deleted_retained;
+        if deleted > 0 {
+            tx.execute("DELETE FROM share_blob_retention WHERE code = ?1", [code])?;
+        }
         let purge = deleted > 0 && delete_blob_rows(&tx, code)?;
         tx.commit()?;
         if purge {
@@ -553,6 +636,10 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute(
             "DELETE FROM shares WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            [now_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM share_blob_retention WHERE retain_until <= ?1",
             [now_ms],
         )?;
         let orphaned: Vec<String> = {

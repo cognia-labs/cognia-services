@@ -598,3 +598,37 @@ async fn legacy_protected_metadata_remains_non_consuming_after_migration() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn head_requests_on_share_content_return_405_and_do_not_consume_views() {
+    let (base, _dir) = start().await;
+    let client = Client::new();
+    let created: Value = client
+        .post(format!("{base}/v1/share"))
+        .bearer_auth(SECRET)
+        .json(&json!({ "envelope": valid_envelope(), "burnAfterRead": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = created["code"].as_str().unwrap();
+
+    for _ in 0..3 {
+        let head = client
+            .head(format!("{base}/v1/share/{code}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    // The single burn-after-read view is still intact for the real GET.
+    let get = client
+        .get(format!("{base}/v1/share/{code}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+}

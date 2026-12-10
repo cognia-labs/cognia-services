@@ -316,6 +316,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/share/{code}/blobs/{blob_id}/{index}",
             put(handlers::put_blob_chunk)
                 .get(handlers::get_blob_chunk)
+                .head(handlers::method_not_allowed)
                 .options(handlers::options)
                 .fallback(handlers::method_not_allowed),
         )
@@ -332,6 +333,7 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/share/{code}",
             get(handlers::read)
+                .head(handlers::method_not_allowed)
                 .patch(handlers::renew)
                 .delete(handlers::delete)
                 .options(handlers::options)
@@ -340,12 +342,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/share/{code}/stats",
             get(handlers::stats)
+                .head(handlers::method_not_allowed)
                 .options(handlers::options)
                 .fallback(handlers::method_not_allowed),
         )
         .route(
             &format!("/v1/share/{{code}}/{PUBLIC_METADATA_SUFFIX}"),
             get(handlers::metadata)
+                .head(handlers::method_not_allowed)
                 .options(handlers::options)
                 .fallback(handlers::method_not_allowed),
         )
@@ -355,6 +359,7 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/orgs/{org_id}/shares",
             get(handlers::list_org_shares)
+                .head(handlers::method_not_allowed)
                 .options(handlers::options)
                 .fallback(handlers::method_not_allowed),
         )

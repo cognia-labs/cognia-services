@@ -426,3 +426,43 @@ async fn blob_routes_answer_preflight_and_refuse_other_methods() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn explicit_revoke_after_last_read_immediately_stops_retained_blob_downloads() {
+    let (base, _dir) = start().await;
+    let client = Client::new();
+    let share = create(
+        &client,
+        &base,
+        json!({ "envelope": valid_envelope(), "burnAfterRead": true }),
+    )
+    .await;
+    upload_two_chunks(&client, &base, &share).await;
+
+    // Last read exhausts the share and issues a ticket; chunk 0 works.
+    let (ticket, _) = read_ticket(&client, &base, &share.code).await;
+    let (status, _) = get_chunk(&client, &base, &share.code, "0", Some(&ticket)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Wrong token cannot cancel retained downloads.
+    let unauth = client
+        .delete(format!("{base}/v1/share/{}", share.code))
+        .header("x-owner-token", "wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Explicit owner revoke purges retained blobs immediately.
+    let revoked = client
+        .delete(format!("{base}/v1/share/{}", share.code))
+        .header("x-owner-token", &share.owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+
+    // Existing read ticket can no longer download chunk 1.
+    let (status, _) = get_chunk(&client, &base, &share.code, "1", Some(&ticket)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

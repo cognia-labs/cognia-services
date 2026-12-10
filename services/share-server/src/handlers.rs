@@ -363,7 +363,9 @@ pub async fn delete_org_share(
     }
 
     let store = state.store.clone();
-    let deleted = tokio::task::spawn_blocking(move || store.delete_in_org(&org_id, &code)).await;
+    let now = now_ms_i64();
+    let deleted =
+        tokio::task::spawn_blocking(move || store.delete_in_org_at(&org_id, &code, now)).await;
     match deleted {
         // A code in another org answers exactly like a code that never
         // existed: anything else is an oracle for which codes are real.
@@ -581,7 +583,11 @@ pub async fn delete(
     let stats_store = state.store.clone();
     let stats_code = code.clone();
     let now = now_ms_i64();
-    let meta = tokio::task::spawn_blocking(move || stats_store.stats(&stats_code, now)).await;
+    let meta = tokio::task::spawn_blocking(move || match stats_store.stats(&stats_code, now)? {
+        Some(meta) => Ok(Some(meta)),
+        None => stats_store.retained_blob_owner(&stats_code, now),
+    })
+    .await;
     let meta = match meta {
         Ok(Ok(Some(meta))) => meta,
         Ok(Ok(None)) => return no_content(),
