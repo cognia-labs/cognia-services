@@ -359,8 +359,14 @@ interface PendingCleanup {
 
 async function stageCleanup(env: LifecycleEnv, cleanup: PendingCleanup): Promise<void> {
   // Persist intent before external I/O so interrupted creation/deletion is recoverable.
+  // For non-retaining revocations/expirations, immediately clear `blobRetainUntil`
+  // and `blobOwner` inside the same transaction so `handleBlobCheck` rejects
+  // tickets right away even if external R2/KV deletion fails transiently (#9).
   await env.lifecycleStorage.transaction(async (tx) => {
     await tx.put({ meta: null, cleanup })
+    if (cleanup.retainBlobsUntil === undefined) {
+      await tx.delete(["blobRetainUntil", "blobOwner"])
+    }
     await tx.setAlarm(Date.now() + 1000)
   })
 }
