@@ -660,23 +660,30 @@ async function handleDelete(request: Request, env: LifecycleEnv, code: string): 
   const meta = await readMeta(env, code)
   if (!meta) {
     // A share that ended by its last view may still retain file blobs until
-    // the read ticket lapses. An explicit owner/org revoke must purge them
-    // immediately so outstanding tickets can no longer download new chunks (#9).
-    const retainUntil = await env.lifecycleStorage.get<number>("blobRetainUntil")
+    // the read ticket lapses — either already committed (`blobRetainUntil`) or
+    // still staged in `cleanup` if a prior R2/KV cleanup was interrupted. An
+    // explicit owner/org revoke must purge them and clear staged retention so
+    // `alarm()` cannot re-arm downloads later (#9).
+    const [storedRetainUntil, storedOwner, staged] = await Promise.all([
+      env.lifecycleStorage.get<number>("blobRetainUntil"),
+      env.lifecycleStorage.get<RetainedBlobOwner>("blobOwner"),
+      env.lifecycleStorage.get<PendingCleanup>("cleanup"),
+    ])
+    const retainUntil = storedRetainUntil ?? staged?.retainBlobsUntil
+    const blobOwner = storedOwner ?? staged?.retainOwner
     if (retainUntil !== undefined) {
       if (Date.now() >= retainUntil) {
-        await purgeBlobs(env, code)
+        await deleteShare(env, code, blobOwner?.orgId ?? staged?.orgId)
         return new Response(null, { status: 204, headers: CORS_HEADERS })
       }
-      const blobOwner = await env.lifecycleStorage.get<RetainedBlobOwner>("blobOwner")
       const ownerMeta = {
         ownerToken: blobOwner?.ownerToken,
-        orgId: blobOwner?.orgId,
+        orgId: blobOwner?.orgId ?? staged?.orgId,
       } as ShareMeta
       if (!(await isShareOwner(request, ownerMeta, env))) {
         return json({ error: "unauthorized" }, 401)
       }
-      await deleteShare(env, code, blobOwner?.orgId)
+      await deleteShare(env, code, ownerMeta.orgId)
       return new Response(null, { status: 204, headers: CORS_HEADERS })
     }
     // Already gone (expired / burned / never existed) → idempotent success
@@ -738,9 +745,14 @@ async function handleDeleteOrgShare(
 
   const meta = await readMeta(env, code)
   if (!meta) {
-    const retainUntil = await env.lifecycleStorage.get<number>("blobRetainUntil")
-    const blobOwner = await env.lifecycleStorage.get<RetainedBlobOwner>("blobOwner")
-    if (retainUntil !== undefined && Date.now() < retainUntil && blobOwner?.orgId === orgId) {
+    const [storedRetainUntil, storedOwner, staged] = await Promise.all([
+      env.lifecycleStorage.get<number>("blobRetainUntil"),
+      env.lifecycleStorage.get<RetainedBlobOwner>("blobOwner"),
+      env.lifecycleStorage.get<PendingCleanup>("cleanup"),
+    ])
+    const retainUntil = storedRetainUntil ?? staged?.retainBlobsUntil
+    const retainedOrgId = storedOwner?.orgId ?? staged?.retainOwner?.orgId ?? staged?.orgId
+    if (retainUntil !== undefined && Date.now() < retainUntil && retainedOrgId === orgId) {
       await deleteShare(env, code, orgId)
       return json({ ok: true })
     }

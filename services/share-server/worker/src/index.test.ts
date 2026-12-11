@@ -967,4 +967,41 @@ describe("ADR-0222 file blobs", () => {
     // Last reader's still-unexpired ticket can no longer fetch remaining chunks.
     expect((await getChunk(code, "1", ticket)).status).toBe(404)
   })
+
+  it("revoking while last-view cleanup is still staged purges blobs and prevents alarm resurrection (#9)", async () => {
+    const { code, ownerToken } = await create({ burnAfterRead: true })
+    const chunk0 = new Uint8Array(40).fill(7)
+    expect((await putChunk(code, ownerToken, "0", chunk0)).status).toBe(204)
+    expect((await commit(code, ownerToken, { chunkCount: 1, totalBytes: 40 })).status).toBe(200)
+    const { ticket } = await readTicket(code)
+
+    // Simulate a crash right after stageCleanup: meta=null, blobRetainUntil absent,
+    // and cleanup still staged with retainBlobsUntil + retainOwner.
+    await runInDurableObject(stub(code), async (_instance, state) => {
+      await state.storage.delete(["blobRetainUntil", "blobOwner"])
+      await state.storage.put("cleanup", {
+        code,
+        retainBlobsUntil: Date.now() + 60_000,
+        retainOwner: { ownerToken },
+      })
+    })
+
+    // Wrong token is rejected even during staged cleanup.
+    expect(
+      (await run(req(`/v1/share/${code}`, { method: "DELETE", headers: { "X-Owner-Token": "wrong" } })))
+        .status
+    ).toBe(401)
+
+    // Owner DELETE overwrites staged cleanup and purges blobs immediately.
+    expect(
+      (await run(req(`/v1/share/${code}`, { method: "DELETE", headers: { "X-Owner-Token": ownerToken } })))
+        .status
+    ).toBe(204)
+
+    // Even if an alarm fires afterwards, retained blobs stay gone.
+    await runInDurableObject(stub(code), async (instance) => {
+      await instance.alarm()
+    })
+    expect((await getChunk(code, "0", ticket)).status).toBe(404)
+  })
 })
