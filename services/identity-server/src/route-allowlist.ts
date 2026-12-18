@@ -37,6 +37,11 @@ export const ALLOWED_AUTH_ROUTES: readonly AllowedRoute[] = [
   // RP-initiated logout.
   { path: "/oauth2/end-session", methods: ["GET", "POST"] },
   { path: "/oauth2/end-session/confirm", methods: ["POST"] },
+  // Browser ceremonies run on this origin. Account settings use bearer APIs.
+  { path: "/passkey/generate-register-options", methods: ["GET"] },
+  { path: "/passkey/verify-registration", methods: ["POST"] },
+  { path: "/passkey/generate-authenticate-options", methods: ["GET"] },
+  { path: "/passkey/verify-authentication", methods: ["POST"] },
   // Social sign-in and its provider callbacks (Apple returns with a form POST).
   { path: "/sign-in/social", methods: ["POST"] },
   { path: "/callback/:id", methods: ["GET", "POST"] },

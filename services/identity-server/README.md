@@ -28,12 +28,12 @@ Access tokens for the sync API (`resource=https://sync.cognia.cn`) are ES256
 
 **Routes.**
 
-- Only the routes in `src/route-allowlist.ts` reach Better Auth: discovery, JWKS, the authorization-code flow, consent, logout, social sign-in and its callbacks.
+- Only the routes in `src/route-allowlist.ts` reach Better Auth: discovery, JWKS, the authorization-code flow, consent, logout, social sign-in, callbacks and the four browser WebAuthn ceremonies.
 - Everything else under `/api/auth` returns 404. That covers password sign-up, client CRUD, account linking and the jwt plugin's `/token`.
 
 **Sign-in.**
 
-- Social only: Feishu (self-built app, keyed `<tenant_key>:<union_id>`), GitHub, Google and Apple. Each is offered only when all of its secrets are set.
+- Social providers include Feishu (self-built app, keyed `<tenant_key>:<union_id>`), GitHub, Google and Apple. Each is offered only when all of its secrets are set.
 - Provider tokens are discarded before they are written. The issuer keeps who the person is, never access to their provider account.
 - Two sign-ins merge into one person only when both providers verified the same email. Feishu never vouches for an email; its accounts carry a `.invalid` placeholder.
 
@@ -42,18 +42,28 @@ Access tokens for the sync API (`resource=https://sync.cognia.cn`) are ES256
 - `/sign-in`, `/consent`, `/error` and `/signed-out`, served in English or Chinese with a per-request CSP nonce.
 - The apps pass `provider=<id>` on the authorize request, so the sign-in page goes straight to that provider.
 
-**CORS.** Only for `WEB_ORIGINS`, on token, revoke, userinfo, JWKS, discovery, `/api/account/config`, `/api/account/identities`, `/api/account/identities/link`, `/api/account/identities/link/claim` and `/api/account/deletion`. Never with credentials.
+**CORS.** Only for `WEB_ORIGINS`, on token, revoke, userinfo, JWKS, discovery, `/api/account/config`, `/api/account/identities`, `/api/account/identities/link`, `/api/account/identities/link/claim` `/api/account/access` and `/api/account/deletion`. Never with credentials.
 
 **Account configuration & linked sign-ins.**
 
-- `GET /api/account/config` returns the deployment's enabled social `providers` and `coolingOffDays`.
+- `GET /api/account/config` returns the deployment's enabled social `providers`, `passkeyRecovery` and `coolingOffDays`.
 - `GET`/`DELETE /api/account/identities` lists or removes a linked social sign-in; removing requires a fresh ID token (`auth_time` ≤ 10 minutes) and refuses removing the person's last remaining sign-in (`409 last_identity`).
 - `POST /api/account/identities/link` (with a fresh ID token + PKCE `code_challenge`) and `POST /api/account/identities/link/claim` add a secondary social sign-in via the existing `/api/auth/callback/:provider` redirect URI without weakening unauthenticated sign-in rules, refusing any external account already owned by another `usr_`.
+
+**Login management and account recovery.**
+
+- Apply migrations 0006 and 0007 before enabling the new Worker. Deploy the service before clients that request enrollment. Older clients ignore the additional config flag.
+- `GET /api/account/access` returns the current person's issuer sessions, their login, activity and expiry times, registered passkey labels, and the last 20 account events. The server identifies the current login from the verified access token. Browser sign-in and app refresh grants tied to one issuer login form one row.
+- `DELETE /api/account/access` accepts either `{sessionId}` for one other login or `{others:true}` for all other logins. It removes associated grants and issuer sessions in a D1 batch. Already issued JWTs can remain valid for up to 15 minutes. This leaves sync devices and paired hosts unchanged.
+- A signed-in user can set up a discoverable passkey before losing their social account. Clients request a fresh OIDC authorization with `provider=passkey-setup`, `login_hint` set to the account subject, `max_age=0` and `prompt=login consent`. The issuer's consent page requires the same signed-in person and completes WebAuthn before authorizing. Keep the issuer hostname stable. Use HTTPS or localhost and a browser supporting WebAuthn JSON conversion. User verification is required.
+- `provider=passkey` with `prompt=login` offers recovery through the same PKCE callback. The passkey challenge lets a user choose their own passkey even when this browser has another active login. The person can then re-link a social provider using the passkey to confirm. Removing a passkey through `DELETE /api/account/access` with `{passkeyId,id_token}` needs a fresh sign-in and another login method. A passkey restores the cloud identity only. It cannot restore a local vault or replace a sync recovery key. Without prior enrollment or another linked sign-in, recovery still depends on the social provider.
+- Active apps check `GET /api/account/access?notice=latest` on launch and on returning to the foreground for a notification of the latest passkey change or use during their login. The hourly purge removes events after 90 days. Account deletion cascades to passkeys and activity records.
 
 **Account deletion.**
 
 - `GET`/`POST`/`DELETE /api/account/deletion` with a bearer access token.
 - Requesting a deletion also needs an ID token from a sign-in at most 10 minutes old.
+- A client can send the reviewed `expectedCoolingOffDays` with the deletion request. A policy change returns `409 period_changed` without scheduling deletion.
 - After the cooling-off period (`ACCOUNT_DELETION_COOLING_OFF_DAYS`, default 7 days) the hourly cron atomically claims due rows into `purging` (non-cancellable `409 deletion_in_progress`), runs purge hooks, removes tokens, consents, sessions, linked accounts and the user, and marks the row `purged` (retrying failed claims with exponential backoff).
 - First the person's sync space is deleted through the `SYNC_ADMIN` service binding (the sync Worker's `SyncAdmin` entrypoint, `services/sync-server`). Staging and production both bind it. Without the binding no hook runs.
 

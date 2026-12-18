@@ -32,6 +32,15 @@ describe("sign-in page", () => {
     expect(html).toContain("<p>Choose how you want to sign in.</p>")
   })
 
+  it("keeps an explicit recovery request separate from social sign-up", async () => {
+    const html = await signInPage(
+      new Request("https://id.test/sign-in?provider=passkey&sig=x"),
+      providers
+    ).text()
+    expect(html).toContain('data-provider="passkey"')
+    expect(html).not.toContain('data-provider="github"')
+  })
+
   it("goes straight to the provider the app asked for", async () => {
     const html = await signInPage(
       new Request("https://id.test/sign-in?client_id=cognia-app&provider=feishu&sig=x"),
@@ -77,7 +86,8 @@ describe("sign-in page", () => {
     const html = await signInPage(new Request("https://id.test/sign-in?sig=x"), {
       providers: {},
     }).text()
-    expect(html).toContain("Sign-in is not available right now.")
+    expect(html).toContain("Social sign-in is unavailable.")
+    expect(html).toContain("Use a recovery passkey")
   })
 
   it("is served by the worker with its security headers", async () => {

@@ -62,6 +62,7 @@ interface StoredAccountRow {
   providerId: string
   accountId: string
   userId: string
+  hasPasskey?: number
   createdAt: string | number | Date | null
 }
 
@@ -144,7 +145,8 @@ function normalizeCreatedAt(raw: StoredAccountRow["createdAt"]): string | null {
 async function listUserSocialRows(db: D1Database, userId: string): Promise<StoredAccountRow[]> {
   const { results } = await db
     .prepare(
-      `SELECT "id", "providerId", "accountId", "userId", "createdAt"
+      `SELECT "id", "providerId", "accountId", "userId", "createdAt",
+              EXISTS (SELECT 1 FROM passkey WHERE userId=?1) AS hasPasskey
        FROM "account"
        WHERE "userId" = ?1
          AND "providerId" IN ('feishu', 'github', 'google', 'apple')
@@ -173,7 +175,7 @@ function toIdentitiesResponse(
   return {
     identities,
     availableProviders: enabledProviders(config),
-    canUnlink: identities.length > 1,
+    canUnlink: identities.length > 1 || !!rows[0]?.hasPasskey,
   }
 }
 
@@ -249,17 +251,17 @@ export async function handleAccountIdentitiesRequest(
       Math.floor(now.getTime() / 1000)
     )
 
-    // Single atomic DELETE refuses to remove the person's last remaining social sign-in.
+    // Keep one usable sign-in method, including an enrolled passkey.
     const removed = await deps.db
       .prepare(
         `DELETE FROM "account"
          WHERE "userId" = ?1
            AND "providerId" = ?2
-           AND (
+           AND (EXISTS (SELECT 1 FROM passkey WHERE userId=?1) OR (
              SELECT COUNT(*) FROM "account"
              WHERE "userId" = ?1
                AND "providerId" IN ('feishu', 'github', 'google', 'apple')
-           ) > 1`
+           ) > 1)`
       )
       .bind(userId, provider)
       .run()

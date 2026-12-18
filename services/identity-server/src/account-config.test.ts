@@ -28,6 +28,7 @@ describe("/api/account/config", () => {
     })
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({
+      passkeyRecovery: true,
       providers: ["github"],
       coolingOffDays: 14,
     })

@@ -3,6 +3,7 @@
  *
  *   /sign-in, /consent, /error, /signed-out   hosted pages
  *   /api/auth/*                               Better Auth, behind the route allowlist
+ *   /api/account/access                       issuer logins, passkeys and activity
  *   /api/account/config                       enabled sign-in providers & cooling-off window
  *   /api/account/identities                   list / unlink backup sign-in methods
  *   /api/account/identities/link(/claim)      explicit secondary social-provider linking
@@ -17,6 +18,8 @@
 import { waitUntil } from "cloudflare:workers"
 import type { JSONWebKeySet } from "jose"
 
+import { ACCESS_PATH, accountAccess } from "./account-access"
+import { FRESH_AUTH_SECONDS } from "./deletion/tokens"
 import { ACCOUNT_CONFIG_PATH, handleAccountConfigRequest } from "./account-config"
 import {
   ACCOUNT_IDENTITIES_LINK_CLAIM_PATH,
@@ -36,7 +39,7 @@ import {
   recordAppReturn,
 } from "./app-return"
 import { createAuth, type Auth } from "./auth"
-import { ConfigError, readConfig, type IdentityConfig } from "./config"
+import { ConfigError, enabledProviders, readConfig, type IdentityConfig } from "./config"
 import { ACCOUNT_DELETION_PATH, isCorsPath, preflightResponse, withCors } from "./cors"
 import { purgeDueDeletions, purgeHooksFor } from "./deletion/purge"
 import { handleDeletionRequest } from "./deletion/routes"
@@ -110,6 +113,18 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return withCors(handleAccountConfigRequest(request, config), request, config.webOrigins)
   }
 
+  if (pathname === ACCESS_PATH) {
+    const auth = await authFor(config, env)
+    const response = await accountAccess(request, {
+      db: env.DB,
+      issuer: config.issuer,
+      audience: config.syncAudience,
+      providers: enabledProviders(config),
+      jwks: () => jwksOf(auth),
+    })
+    return withCors(response, request, config.webOrigins)
+  }
+
   if (pathname === ACCOUNT_DELETION_PATH) {
     const auth = await authFor(config, env)
     const response = await handleDeletionRequest(request, {
@@ -156,7 +171,42 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     auth,
   })
   if (linkCallback) return linkCallback
+  if (
+    pathname === "/api/auth/passkey/generate-register-options" ||
+    pathname === "/api/auth/passkey/verify-registration"
+  ) {
+    const current = await auth.api.getSession({ headers: request.headers })
+    if (
+      !current ||
+      request.headers.get("x-cognia-account") !== current.user.id ||
+      Date.now() - current.session.createdAt.getTime() > FRESH_AUTH_SECONDS * 1000
+    ) {
+      return Response.json({ error: "fresh_login_required" }, { status: 403 })
+    }
+  }
+  // Start discoverable authentication without the browser’s current account
+  // hint. Registration remains account-bound. Keep the new challenge cookie
+  // on the response so the hosted page can finish the ceremony.
+  if (pathname === "/api/auth/passkey/generate-authenticate-options") {
+    const headers = new Headers(request.headers)
+    headers.delete("cookie")
+    request = new Request(request, { headers })
+  }
   const handled = await auth.handler(request)
+  // Hosted passkey and consent flows receive a JSON redirect. Native clients
+  // need the same app-return handoff as a social callback's Location header.
+  if (
+    handled.ok &&
+    (pathname === "/api/auth/passkey/verify-authentication" ||
+      pathname === "/api/auth/oauth2/consent")
+  ) {
+    const body = await handled
+      .clone()
+      .json<{ url?: string; redirect_uri?: string }>()
+      .catch(() => null)
+    const target = body?.url ?? body?.redirect_uri ?? null
+    if (isNativeAppRedirect(target)) await recordAppReturn(env.DB, target, Date.now())
+  }
   const location = handled.headers.get("location")
   if (isNativeAppRedirect(location)) await recordAppReturn(env.DB, location, Date.now())
   // A browser navigation bound for the native app gets a page to land on
@@ -174,6 +224,13 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 }
 
 export async function runScheduled(env: Env, now: Date = new Date()) {
+  try {
+    await env.DB.prepare("DELETE FROM account_activity WHERE occurred < ?")
+      .bind(Math.floor(now.getTime() / 1000) - 90 * 86400)
+      .run()
+  } catch (error) {
+    console.error("[identity] failed to purge account activity", error)
+  }
   try {
     await purgeExpiredAppReturns(env.DB, now.getTime())
   } catch (error) {

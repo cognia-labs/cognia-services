@@ -9,6 +9,7 @@
  * this site's cookies.
  */
 
+import { ACCESS_PATH } from "./account-access"
 import { ACCOUNT_CONFIG_PATH } from "./account-config"
 import {
   ACCOUNT_IDENTITIES_LINK_CLAIM_PATH,
@@ -26,6 +27,7 @@ const CORS_PATHS = new Set([
   `${AUTH_BASE_PATH}/jwks`,
   `${AUTH_BASE_PATH}/.well-known/openid-configuration`,
   `${AUTH_BASE_PATH}/.well-known/oauth-authorization-server`,
+  ACCESS_PATH,
   ACCOUNT_CONFIG_PATH,
   ACCOUNT_DELETION_PATH,
   ACCOUNT_IDENTITIES_PATH,

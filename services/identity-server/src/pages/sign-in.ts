@@ -21,7 +21,30 @@ const data = JSON.parse(document.getElementById("page-data").textContent);
 const status = document.getElementById("status");
 const buttons = Array.from(document.querySelectorAll("button[data-provider]"));
 const oauthQuery = location.search.slice(1);
+async function recover() {
+  if (!window.PublicKeyCredential?.parseRequestOptionsFromJSON) {
+    status.textContent = data.unsupported;
+    return;
+  }
+  buttons.forEach((button) => {button.disabled=true;});
+  try {
+    const options = await fetch("/api/auth/passkey/generate-authenticate-options");
+    if (!options.ok) throw new Error();
+    const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(await options.json());
+    publicKey.userVerification = "required";
+    const credential = await navigator.credentials.get({publicKey});
+    const response=await fetch("/api/auth/passkey/verify-authentication", {
+      method:"POST", headers:{"content-type":"application/json","accept":"application/json"},
+      body:JSON.stringify({response: credential.toJSON(), oauth_query:oauthQuery})
+    });
+    const result=await response.json();
+    if(response.ok && typeof result.url==="string"){location.assign(result.url);return;}
+  } catch {}
+  status.textContent=data.passkeyFailed;
+  buttons.forEach((button)=>{button.disabled=false;});
+}
 async function start(provider) {
+  if (provider==="passkey") return recover();
   buttons.forEach((button) => { button.disabled = true; });
   status.textContent = data.redirecting[provider] || "";
   try {
@@ -62,6 +85,8 @@ export function signInPage(request: Request, config: Pick<IdentityConfig, "provi
   let body = `<h1>${escapeHtml(t(locale, "signIn.title"))}</h1>`
   if (!fromAuthorize) {
     body += `<p>${escapeHtml(t(locale, "signIn.startFromApp"))}</p>`
+  } else if (requested === "passkey") {
+    body += `<p>${escapeHtml(t(locale, "passkey.use"))}</p>`
   } else if (providers.length === 0) {
     body += `<p>${escapeHtml(t(locale, "signIn.noProviders"))}</p>`
   } else {
@@ -76,10 +101,15 @@ export function signInPage(request: Request, config: Pick<IdentityConfig, "provi
       .join("")
     body += `</div>`
   }
+  if (fromAuthorize) {
+    body += `<div class="actions"><button type="button" data-provider="passkey"${autoProvider ? " disabled" : ""}>${escapeHtml(t(locale, "passkey.use"))}</button></div>`
+  }
   body += `<div id="status" class="status" role="status" aria-live="polite"></div>`
 
   const data = {
     autoProvider,
+    unsupported: t(locale, "passkey.unsupported"),
+    passkeyFailed: t(locale, "passkey.failed"),
     failed: t(locale, "signIn.failed"),
     redirecting: Object.fromEntries(
       providers.map((id) => [
@@ -96,7 +126,7 @@ export function signInPage(request: Request, config: Pick<IdentityConfig, "provi
     icon: autoProvider ? "waiting" : "welcome",
     showcase: { heading: t(locale, "brand.tagline"), text: t(locale, "signIn.subtitle") },
     body,
-    ...(fromAuthorize && providers.length > 0 ? { data, script: SCRIPT } : {}),
+    ...(fromAuthorize ? { data, script: SCRIPT } : {}),
   })
   return htmlResponse(html, nonce)
 }

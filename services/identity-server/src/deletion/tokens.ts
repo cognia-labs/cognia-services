@@ -41,6 +41,10 @@ export function bearerToken(request: Request): string | null {
 
 /** Verify a sync-API access token and return its `usr_` subject. */
 export async function verifyAccessToken(token: string, input: TokenVerifierInput): Promise<string> {
+  return (await verifyAccountClaims(token, input)).sub
+}
+
+export async function verifyAccountClaims(token: string, input: TokenVerifierInput) {
   try {
     const { payload } = await jwtVerify(token, createLocalJWKSet(input.jwks), {
       issuer: input.issuer,
@@ -51,7 +55,7 @@ export async function verifyAccessToken(token: string, input: TokenVerifierInput
     if (typeof payload.sub !== "string" || !USER_ID.test(payload.sub)) {
       throw new AccountTokenError(401, "access token has no person subject")
     }
-    return payload.sub
+    return { sub: payload.sub, sid: typeof payload.sid === "string" ? payload.sid : null }
   } catch (error) {
     if (error instanceof AccountTokenError) throw error
     throw new AccountTokenError(401, "access token is invalid")

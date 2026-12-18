@@ -16,6 +16,18 @@ function deletion(method: string, accessToken?: string, body?: unknown, origin?:
 }
 
 describe("/api/account/deletion", () => {
+  it("leaves the account unchanged if the reviewed cooling-off period changed", async () => {
+    const { tokens } = await signInAndGetTokens()
+    const response = await deletion("POST", tokens.access_token, {
+      id_token: tokens.id_token,
+      expectedCoolingOffDays: 30,
+    })
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ error: "period_changed" })
+    expect(await (await deletion("GET", tokens.access_token)).json()).toMatchObject({
+      status: "none",
+    })
+  })
   it("requires a bearer access token", async () => {
     const response = await deletion("GET")
     expect(response.status).toBe(401)

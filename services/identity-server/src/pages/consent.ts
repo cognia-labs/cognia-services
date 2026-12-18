@@ -15,8 +15,36 @@ const SCRIPT = `
 const data = JSON.parse(document.getElementById("page-data").textContent);
 const status = document.getElementById("status");
 const buttons = Array.from(document.querySelectorAll("button[data-accept]"));
+let enrolled = false;
+async function enroll() {
+  if (!window.PublicKeyCredential?.parseCreationOptionsFromJSON) {
+    status.textContent = data.unsupported;
+    return false;
+  }
+  const headers = { "x-cognia-account": data.target, "content-type": "application/json" };
+  const options = await fetch("/api/auth/passkey/generate-register-options", {headers});
+  if (!options.ok) throw new Error();
+  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(await options.json());
+  const credential = await navigator.credentials.create({publicKey});
+  const saved = await fetch("/api/auth/passkey/verify-registration", {
+    method:"POST", headers, body:JSON.stringify({ response:credential.toJSON() })
+  });
+  if (!saved.ok) throw new Error();
+  enrolled = true;
+  status.textContent = data.done;
+  return true;
+}
 async function decide(accept) {
   buttons.forEach((button) => { button.disabled = true; });
+  if (data.target && accept && !enrolled) {
+    try {
+      if (!await enroll()) { buttons.forEach((button)=>{button.disabled=false}); return; }
+    } catch {
+      status.textContent=data.passkeyFailed;
+      buttons.forEach((button)=>{button.disabled=false});
+      return;
+    }
+  }
   try {
     const response = await fetch("/api/auth/oauth2/consent", {
       method: "POST",
@@ -61,10 +89,13 @@ export async function consentPage(request: Request, db: D1Database): Promise<Res
     .split(" ")
     .filter((scope) => KNOWN_SCOPES.has(scope))
   const name = client.name || clientId
+  const target =
+    url.searchParams.get("provider") === "passkey-setup" ? url.searchParams.get("login_hint") : null
   const body = `<h1>${escapeHtml(t(locale, "consent.title", { client: name }))}</h1>
 <p>${escapeHtml(t(locale, "consent.scopes"))}</p>
 <ul>${scopes.map((scope) => `<li>${escapeHtml(t(locale, `scope.${scope}` as MessageKey))}</li>`).join("")}</ul>
-<div class="actions"><button type="button" class="primary" data-accept="true">${escapeHtml(t(locale, "consent.allow"))}</button>
+${target ? `<p>${escapeHtml(t(locale, "passkey.hint"))}</p>` : ""}
+<div class="actions"><button type="button" class="primary" data-accept="true">${escapeHtml(t(locale, target ? "passkey.setup" : "consent.allow"))}</button>
 <button type="button" data-accept="false">${escapeHtml(t(locale, "consent.deny"))}</button></div>
 <div id="status" class="status" role="status" aria-live="polite"></div>`
   const html = renderDocument({
@@ -73,7 +104,13 @@ export async function consentPage(request: Request, db: D1Database): Promise<Res
     nonce,
     icon: "consent",
     body,
-    data: { failed: t(locale, "consent.failed") },
+    data: {
+      target,
+      failed: t(locale, "consent.failed"),
+      unsupported: t(locale, "passkey.unsupported"),
+      passkeyFailed: t(locale, "passkey.failed"),
+      done: t(locale, "passkey.done"),
+    },
     script: SCRIPT,
   })
   return htmlResponse(html, nonce)

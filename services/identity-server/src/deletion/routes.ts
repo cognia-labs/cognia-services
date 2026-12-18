@@ -106,6 +106,14 @@ export async function handleDeletionRequest(
       { jwks, issuer: deps.issuer },
       Math.floor(now.getTime() / 1000)
     )
+    const expected = (body as { expectedCoolingOffDays?: unknown }).expectedCoolingOffDays
+    if (expected !== undefined && expected !== deps.coolingOffDays) {
+      return oauthError(
+        409,
+        "period_changed",
+        "Review the new cooling-off period before confirming"
+      )
+    }
     return json(
       stateOf(await requestDeletion(deps.db, userId, now, deps.coolingOffDays), deps.coolingOffDays)
     )

@@ -9,11 +9,13 @@
  *   migration (`first-party-clients.ts`); every client and resource management
  *   path is closed (`clientPrivileges` / `resourcePrivileges`, plus the route
  *   allowlist in `route-allowlist.ts`).
- * - Sign-in is social only. Provider tokens are dropped before they are
+ * - Social sign-in and enrolled passkeys only. Provider tokens are dropped before they are
  *   written: the issuer keeps who the person is, never access to their
  *   provider account.
  */
 
+import { passkey } from "@better-auth/passkey"
+import { APIError } from "better-auth/api"
 import { betterAuth, type BetterAuthOptions } from "better-auth"
 import { jwt } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
@@ -182,6 +184,22 @@ export function authOptions(
         : {}),
     },
     plugins: [
+      passkey({
+        rpName: "Cognia",
+        rpID: new URL(config.baseUrl).hostname,
+        origin: config.baseUrl,
+        authenticatorSelection: { residentKey: "required", userVerification: "required" },
+        registration: {
+          afterVerification({ verification }) {
+            if (!verification.registrationInfo?.userVerified) throw new APIError("FORBIDDEN")
+          },
+        },
+        authentication: {
+          afterVerification({ verification }) {
+            if (!verification.authenticationInfo.userVerified) throw new APIError("FORBIDDEN")
+          },
+        },
+      }),
       jwt({
         jwks: {
           // P-256, the curve ADR-0215 standardizes on. Keys rotate lazily on

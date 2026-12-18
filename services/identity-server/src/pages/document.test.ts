@@ -56,6 +56,11 @@ describe("page document", () => {
       icon: "failed",
     })
     expect(failed).toContain('class="brand"')
+    expect(failed).toMatch(/<link rel="icon"[^>]*href="data:image\/webp;base64,/)
+    expect(failed).toContain('<img class="portrait" alt=""')
+    expect(failed).toContain('class="orbit" aria-hidden="true"')
+    expect(failed).toContain("prefers-reduced-motion:no-preference")
+    expect(failed).not.toMatch(/<img[^>]+src="https?:/)
     expect(failed).toContain("<span>Cognia</span><small>账号</small>")
     expect(failed).toContain('data-icon="failed"')
     expect(failed).toContain(`<img src="${PAGE_ICONS.failed}" alt=""`)
@@ -78,6 +83,21 @@ describe("page document", () => {
     expect(html).toContain("<h2>&lt;Agents&gt;</h2><p>a &amp; b</p>")
     // Narrow screens still get the card's own hero.
     expect(html.split(PAGE_ICONS.welcome)).toHaveLength(3)
+  })
+
+  it("keeps the waiting state on the visible artwork at both breakpoints", () => {
+    const html = renderDocument({
+      locale: "en",
+      title: "t",
+      nonce: "n",
+      body: "",
+      icon: "waiting",
+      showcase: { heading: "Agents", text: "a" },
+    })
+    expect(html).toContain('<div class="disc" data-icon="waiting">')
+    expect(html).toContain('<main class="card" data-icon="waiting">')
+    expect(html).toContain(".stage:has(.actions button:disabled) .orbit")
+    expect(html).not.toMatch(/\[data-icon="waiting"\] \.orbit\{[^}]*infinite/)
   })
 
   it("styles nothing outside the nonce'd style element", () => {

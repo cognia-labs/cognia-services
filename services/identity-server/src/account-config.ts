@@ -11,6 +11,7 @@ import { enabledProviders, type IdentityConfig, type ProviderId } from "./config
 export const ACCOUNT_CONFIG_PATH = "/api/account/config"
 
 export interface PublicAccountConfig {
+  passkeyRecovery: true
   providers: ProviderId[]
   coolingOffDays: number
 }
@@ -24,6 +25,7 @@ export function handleAccountConfigRequest(
     return new Response(null, { status: 405, headers: { allow: "GET, HEAD" } })
   }
   const body: PublicAccountConfig = {
+    passkeyRecovery: true,
     providers: enabledProviders(config),
     coolingOffDays: config.coolingOffDays,
   }
